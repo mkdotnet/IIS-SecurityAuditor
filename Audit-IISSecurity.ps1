@@ -112,6 +112,13 @@ $worker = {
         }
         return [pscustomobject]$out
     }
+    function Test-AccessDenied([System.Exception]$Exception) {
+        while ($Exception) {
+            if ($Exception -is [UnauthorizedAccessException] -or $Exception.HResult -eq -2147024891) {return $true}
+            $Exception=$Exception.InnerException
+        }
+        return $false
+    }
     function Get-InstallEvents([string]$LogName,[string]$Source,[datetime]$Since) {
         $out=[ordered]@{Status='UNKNOWN';Events=@()}
         try {
@@ -128,7 +135,7 @@ $worker = {
             if ($out.Events.Count -lt $ev.Count) {$out.Status='PARTIAL'}
         } catch {
             if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') {$out.Status='NO_EVENTS'}
-            elseif ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.HResult -eq -2147024891) {$out.Status='ACCESS_DENIED'}
+            elseif (Test-AccessDenied $_.Exception) {$out.Status='ACCESS_DENIED'}
             else {$out.Status='UNAVAILABLE'}
         }
         return [pscustomobject]$out
@@ -359,11 +366,12 @@ $worker = {
             $si=New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop
             $r.WuaRebootStatus=if ($si.RebootRequired) {'REQUIRED'} else {'NOT_REQUIRED'}
         } catch {
-            if ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.HResult -eq -2147024891) {
+            if (Test-AccessDenied $_.Exception) {
                 $r.WuaRebootStatus=if ($IsRemote) {'UNAVAILABLE_REMOTE'} else {'ACCESS_DENIED'}
                 $notes.Add("WUA reboot flag: $($r.WuaRebootStatus) (0x80070005); independent evidence retained.")
             } else {$r.WuaRebootStatus='ERROR';$notes.Add("WUA reboot flag: $($_.Exception.Message)")}
         }
+        if ($UseLocalWuaCollector) {$r.LocalWuaCleanup='NOT_NEEDED'}
         if ($UseLocalWuaCollector -and $IsRemote -and $r.WuaRebootStatus -notin @('REQUIRED','NOT_REQUIRED')) {
             $probe=Invoke-LocalWuaRebootProbe
             $r.WuaRebootStatus=$probe.Status; $r.WuaRebootSource='LOCAL_SYSTEM_TASK'; $r.LocalWuaCleanup=$probe.Cleanup
@@ -393,7 +401,7 @@ $worker = {
                     }
                 }
             }
-        } catch {$r.WuaHistoryStatus='UNAVAILABLE';$notes.Add("WUA history: $($_.Exception.Message)")}
+        } catch {$r.WuaHistoryStatus=if (Test-AccessDenied $_.Exception) {'ACCESS_DENIED'} else {'UNAVAILABLE'};$notes.Add("WUA history: $($_.Exception.Message)")}
         $since=[datetime]'2026-12-08'
         $sys=Get-InstallEvents 'System' 'SYSTEM_EVENT19' $since
         $op=Get-InstallEvents 'Microsoft-Windows-WindowsUpdateClient/Operational' 'OPERATIONAL_EVENT19' $since
