@@ -140,3 +140,20 @@ Open Report.html locally in a modern browser. It works offline and requires Java
 - Direct WUA COM result is separate from the final probe. A successful optional local probe does not leave a misleading access-denied warning in Notes.
 
 The HTML now embeds full detailed evidence. Treat the HTML itself as sensitive, even if columns are hidden. The standalone CSV/JSON files remain available.
+
+## Standalone server / workgroup (no domain membership)
+
+Copy Audit-IISSecurity.ps1 to the target Windows server, review its source, then open 64-bit Windows PowerShell 5.1 as Administrator in that directory. Git, Active Directory, RSAT, Kerberos and WinRM are not required for local execution.
+
+```powershell
+# Quick CVE baseline and configuration audit
+.\Audit-IISSecurity.ps1 -Local -FastOnly -OpenReport
+
+# Full audit including configured-source Windows Update search
+.\Audit-IISSecurity.ps1 -Local -OpenReport
+
+# Full audit plus bounded threat triage for the past 30 days
+.\Audit-IISSecurity.ps1 -Local -ThreatHunt -HuntDays 30 -OpenReport
+```
+
+Local execution targets only the current computer. The WUA reboot flag is queried directly on the host; WinRM-specific COM restrictions do not apply, although other local WUA errors may still occur. Do not specify -LocalWuaCollector: no temporary remote task is needed. The full online update search requires access to the configured update source. Reports are generated locally; the HTML dashboard can be opened offline in a modern browser, including on another authorized management computer if the server has no browser (omit -OpenReport in that case). Protect transferred reports as confidential. No updates are installed and no reboot is initiated.
