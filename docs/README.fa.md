@@ -8,10 +8,36 @@
 
 روی سیستم مدیریتی عضو دامین، با Windows PowerShell 5.1 نسخه ۶۴ بیتی و دسترسی مجاز اجرا کنید. ابتدا سورس را بازبینی کنید.
 
+### دانلود بدون نیاز به Git
+
+[دانلود مستقیم فایل PowerShell](https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1) (با نام `Audit-IISSecurity.ps1` ذخیره کنید) یا [دانلود کل پروژه به‌صورت ZIP](https://github.com/mkdotnet/IIS-SecurityAuditor/archive/refs/heads/main.zip) و استخراج آن.
+
+برای دانلود مستقیم فایل در پوشه جاری با Windows PowerShell 5.1:
+
+```powershell
+Invoke-WebRequest -UseBasicParsing `
+    -Uri 'https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1' `
+    -OutFile '.\Audit-IISSecurity.ps1'
+```
+
+ابتدا سورس دانلودشده را بررسی کنید. پس از اطمینان از قابل اعتماد بودن فایل:
+
+```powershell
+Unblock-File .\Audit-IISSecurity.ps1
+```
+
+در صورت نصب Git، روش زیر نیز قابل استفاده است:
+
 ```powershell
 git clone https://github.com/mkdotnet/IIS-SecurityAuditor.git
 cd IIS-SecurityAuditor
-Unblock-File .\Audit-IISSecurity.ps1
+```
+
+لینک‌های دانلود همیشه آخرین نسخه شاخه main را دریافت می‌کنند، نه یک Release ثابت. برای به‌روزرسانی فایل مستقل، آن را دوباره دانلود و بررسی کنید. اگر سرور به GitHub دسترسی ندارد، فایل را روی سیستم مدیریتی مجاز دانلود و به سرور منتقل کنید.
+
+### اجرا
+
+```powershell
 .\Audit-IISSecurity.ps1 -Local -FastOnly -OpenReport
 .\Audit-IISSecurity.ps1 -AllDomainServers -FastOnly -ThrottleLimit 16 -OpenReport
 ```
@@ -59,7 +85,7 @@ Unblock-File .\Audit-IISSecurity.ps1
 
 این گزینه روی سرور مقصد یک Scheduled Task موقت با حساب SYSTEM ایجاد می‌کند، فقط Reboot Flag را می‌خواند و برای حذف Task تلاش می‌کند. در صورت قطع ناگهانی اسکن، Task باقیمانده را بررسی کنید. در حالت پیش‌فرض هیچ Taskی ایجاد نمی‌شود. این قابلیت جایگزین اسکن کامل Windows Update نیست.
 
-برای به‌روزرسانی کد پروژه: `git pull --ff-only`. ابتدا روی یک یا دو سرور آزمایش کنید.
+برای به‌روزرسانی نسخه Git از `git pull --ff-only` استفاده کنید؛ اگر فایل را مستقیم دانلود کرده‌اید، دوباره از لینک دانلود دریافت و بررسی کنید. ابتدا روی یک یا دو سرور آزمایش کنید.
 
 ## داشبورد نسخه 2.3
 
