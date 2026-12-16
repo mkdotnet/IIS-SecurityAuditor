@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.4 — 2026-12-16
+
+### Added
+- Target-local IPv4 and IPv6 adapter address inventories and IP collection coverage, exported in CSV and JSON. IPv4 is visible in the 13-column essential view; IPv6 and IP inventory coverage are selectable.
+- Offline English/Persian help switch in the toolbar and help dialog, covering all 78 summary fields and 68 enumerated states plus dynamic values. Titles and status codes remain English; Persian descriptions and actions are right-to-left.
+- Updated dashboard contract tests and bilingual documentation.
+
+### Notes
+- IP inventory excludes loopback and unspecified addresses, retains multiple addresses, and never infers an address from controller DNS for unreachable targets.
+- Windows adapter integration and browser interaction tests remain required.
+
+
 ## 2.3 — 2026-12-16
 
 ### Documentation
