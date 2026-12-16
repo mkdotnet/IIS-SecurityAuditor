@@ -1,20 +1,24 @@
 # IIS Security Auditor
 
+**[English](README.md) | [راهنمای فارسی (Persian)](docs/README.fa.md)**
+
 Read-only by default PowerShell auditing for Windows patch compliance, IIS, ASP.NET and Active Directory estates.
 
 **Version 2.3 | CVE baseline: 2026-12-16 | Preview**
 
 Designed for administrators managing multiple Windows servers, including hosts without IIS. Collects local or authenticated remote evidence and produces CSV, JSON and a self-contained HTML report. It does not exploit vulnerabilities, install updates, restart servers, recycle pools or change security settings.
 
-## Quick start
+## Quick Start
 
-Review the source before running it with administrative privileges. Use 64-bit Windows PowerShell 5.1 on Windows.
+Use 64-bit Windows PowerShell 5.1. Choose **either Option A or Option B**, then continue to Step 2. Git is not required.
 
-### Download (Git is not required)
+### Step 1 — Get the script
 
-[Download the PowerShell script directly](https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1) (save as `Audit-IISSecurity.ps1`) or [download the entire project as ZIP](https://github.com/mkdotnet/IIS-SecurityAuditor/archive/refs/heads/main.zip) and extract it.
+#### Option A — Direct download (without Git)
 
-Alternatively, download the standalone script into your current directory with Windows PowerShell 5.1:
+[Download Audit-IISSecurity.ps1](https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1) · [Download full project ZIP](https://github.com/mkdotnet/IIS-SecurityAuditor/archive/refs/heads/main.zip)
+
+Save the script in your working directory, or download it directly with PowerShell:
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing `
@@ -22,36 +26,34 @@ Invoke-WebRequest -UseBasicParsing `
     -OutFile '.\Audit-IISSecurity.ps1'
 ```
 
-Review the downloaded script before executing it with administrative privileges. For a trusted, reviewed copy:
-
-```powershell
-Unblock-File .\Audit-IISSecurity.ps1
-```
-
-If Git is installed, cloning is also supported:
+#### Option B — Clone with Git
 
 ```powershell
 git clone https://github.com/mkdotnet/IIS-SecurityAuditor.git
 cd IIS-SecurityAuditor
 ```
 
-The direct script and ZIP links track the latest main branch, not an immutable versioned release. To update a standalone copy, download it again and review the changes. If GitHub access is blocked on the target server, download from an authorized management computer and transfer the file securely.
+### Step 2 — Run the audit (both options)
 
-### Run
+Review the source and verify that you trust it before running as Administrator. Open PowerShell in the directory containing the script.
 
 ```powershell
+# Review the script before unblocking and running it
+Unblock-File .\Audit-IISSecurity.ps1
 
-# Local, urgent baseline assessment (no online WUA search)
+# Audit this server only (domain membership is not required)
 .\Audit-IISSecurity.ps1 -Local -FastOnly -OpenReport
 
-# Pilot two authorized servers
+# Pilot two authorized domain servers
 .\Audit-IISSecurity.ps1 -ComputerName IIS-01.example.test,IIS-02.example.test -FastOnly -ThrottleLimit 2 -OpenReport
 
-# Discover enabled Windows Server computer objects in AD
+# Discover and audit all enabled Windows Server computer objects in AD
 .\Audit-IISSecurity.ps1 -AllDomainServers -FastOnly -ThrottleLimit 16 -OpenReport
 ```
 
 For a full update assessment, omit `-FastOnly`. The online Windows Update Agent (WUA) search uses the configured update source (including WSUS) and may refresh local WUA metadata. Use a staged rollout before scanning an entire estate.
+
+The download links track the latest main branch, not an immutable versioned release. To update, download the script again or use `git pull --ff-only` for a Git clone. Review changes before execution. If GitHub access is blocked on the target, download on an authorized management computer and transfer the file securely.
 
 ## Features
 
