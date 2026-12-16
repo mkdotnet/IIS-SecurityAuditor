@@ -741,6 +741,159 @@ $worker = {
     [pscustomobject]$r
 }
 
+
+# MSRC CVRF preview engine. Advisory data is never executed or used as a URL.
+function Read-MsrcCvrf([string]$Content,[string]$Document) {
+    $settings=New-Object Xml.XmlReaderSettings
+    $settings.DtdProcessing=[Xml.DtdProcessing]::Prohibit;$settings.XmlResolver=$null;$settings.MaxCharactersInDocument=60000000
+    $reader=[Xml.XmlReader]::Create((New-Object IO.StringReader($Content)),$settings)
+    try {$xml=New-Object Xml.XmlDocument;$xml.XmlResolver=$null;$xml.Load($reader)} finally {$reader.Dispose()}
+    if ($xml.DocumentElement.LocalName -ne 'cvrfdoc') {throw 'Expected CVRF XML document'}
+    $products=@{}
+    foreach ($p in $xml.SelectNodes("/*[local-name()='cvrfdoc']/*[local-name()='ProductTree']//*[local-name()='FullProductName']")) {
+        $id=$p.GetAttribute('ProductID')
+        if (-not $id -or -not $p.InnerText.Trim()) {continue}
+        if ($products.ContainsKey($id) -and $products[$id] -ne $p.InnerText.Trim()) {throw "Conflicting CVRF ProductID: $id"}
+        $products[$id]=$p.InnerText.Trim()
+    }
+    $vulns=@($xml.SelectNodes("/*[local-name()='cvrfdoc']/*[local-name()='Vulnerability']"))
+    if (-not $products.Count -or -not $vulns.Count) {throw 'Missing CVRF product tree or vulnerabilities'}
+    $revision=$xml.SelectSingleNode("/*/*[local-name()='DocumentTracking']/*[local-name()='CurrentReleaseDate']")
+    foreach ($v in $vulns) {
+        $cve=[string]$v.SelectSingleNode("./*[local-name()='CVE']").InnerText
+        $title=[string]$v.SelectSingleNode("./*[local-name()='Title']").InnerText
+        if ($cve -notmatch '^CVE-\d{4}-\d{4,}$') {continue}
+        # Product/feature scope, not fixed CVE IDs. Include future advisories with matching terminology.
+        if ($title -notmatch '(?i)\b(IIS|Internet Information Services|HTTP\.sys|HTTP Protocol Stack|ASP\.NET|\.NET Framework|\.NET|QUIC)\b' -and $title -notmatch '(?i)(^|\s)\.NET\b') {continue}
+        $affected=@($v.SelectNodes("./*[local-name()='ProductStatuses']/*[local-name()='Status' and @Type='Known Affected']/*[local-name()='ProductID']") | ForEach-Object {$_.InnerText} | Sort-Object -Unique)
+        if (-not $affected.Count) {
+            [pscustomobject]@{CVE=$cve;Title=$title;ProductID='';ProductName='';Severity='Unknown';KB='';FixedBuild='';Document=$Document;Revision=[string]$revision.InnerText;SourceStatus='NO_AFFECTED_PRODUCTS'}
+            continue
+        }
+        foreach ($id in $affected) {
+            $name=[string]$products[$id]
+            $severity=@($v.SelectNodes("./*[local-name()='Threats']/*[local-name()='Threat' and @Type='Severity']") | Where-Object {@($_.SelectNodes("./*[local-name()='ProductID']") | ForEach-Object {$_.InnerText}) -contains $id} | ForEach-Object {$_.SelectSingleNode("./*[local-name()='Description']").InnerText} | Sort-Object -Unique) -join '; '
+            if (-not $severity) {$severity='Unknown'}
+            $fixes=@($v.SelectNodes("./*[local-name()='Remediations']/*[local-name()='Remediation' and @Type='Vendor Fix']") | Where-Object {@($_.SelectNodes("./*[local-name()='ProductID']") | ForEach-Object {$_.InnerText}) -contains $id})
+            if (-not $fixes.Count) {
+                [pscustomobject]@{CVE=$cve;Title=$title;ProductID=$id;ProductName=$name;Severity=$severity;KB='';FixedBuild='';Document=$Document;Revision=[string]$revision.InnerText;SourceStatus=if ($name) {'NO_VENDOR_FIX'} else {'UNKNOWN_PRODUCT_ID'}}
+                continue
+            }
+            foreach ($fix in $fixes) {
+                $description=[string]$fix.SelectSingleNode("./*[local-name()='Description']").InnerText
+                $kb=if ($description.Trim() -match '^(?:KB)?(\d{6,8})$') {"KB$($Matches[1])"} else {''}
+                $fixed=[string]$fix.SelectSingleNode("./*[local-name()='FixedBuild']").InnerText
+                [pscustomobject]@{CVE=$cve;Title=$title;ProductID=$id;ProductName=$name;Severity=$severity;KB=$kb;FixedBuild=$fixed;Document=$Document;Revision=[string]$revision.InnerText;SourceStatus=if ($name) {'VENDOR_FIX'} else {'UNKNOWN_PRODUCT_ID'}}
+            }
+        }
+    }
+}
+function Get-MsrcServerProduct($Data) {
+    # Conservative server mapping only. Never infer a client, ESU, Azure or Hotpatch branch.
+    if (-not $Data.OSBuildVerified -or $Data.Build -notmatch '^(\d+)\.\d+$') {return ''}
+    $build=[int]$Matches[1]
+    $year=switch ($build) {14393 {'2016'} 17763 {'2019'} 20348 {'2022'} 26100 {'2025'} default {''}}
+    if (-not $year -or [string]$Data.OS -notmatch "Windows Server $year\b" -or [string]$Data.Edition -notmatch '^(ServerStandard|ServerDatacenter)(Core)?$') {return ''}
+    $suffix=switch ([string]$Data.InstallationType) {'Server Core' {' (Server Core installation)'} 'Server' {''} default {'?'}}
+    if ($suffix -eq '?') {return ''}
+    "Windows Server $year$suffix"
+}
+function Get-MsrcAssessment($Data,$Rule) {
+    $name=[string]$Rule.ProductName;$product=Get-MsrcServerProduct $Data
+    $status='PRODUCT_MAPPING_REVIEW';$evidence='No verified exact product/servicing mapping.'
+    if ($Data.Overall -in @('REMOTE_FAILED','AUDIT_ERROR')) {return [pscustomobject]@{Status='AUDIT_UNAVAILABLE';Evidence='Target audit did not complete.'}}
+    if ($product -and $name -eq $product) {
+        if ($Rule.SourceStatus -ne 'VENDOR_FIX') {$status='NO_VENDOR_FIX_REVIEW';$evidence='No applicable vendor-fix entry in this document.'}
+        elseif ($Rule.KB -and @($Data.MissingUpdates | Where-Object {($_.KB -split ';') -contains $Rule.KB}).Count) {
+            $status='UPDATE_OFFERED';$evidence='Matching KB offered by configured update source.'
+        } elseif ($Rule.KB -and $Data.InstalledKBs -contains $Rule.KB) {
+            $status='KB_PRESENT';$evidence='Exact product-linked KB appears in installed QFE inventory; reboot remains separate.'
+        } elseif ($product -notmatch '2025' -and $Rule.FixedBuild -match '^10\.0\.(\d+)\.(\d+)$') {
+            $fixedBase=$Matches[1];$fixedUbr=$Matches[2]
+            if ($Data.Build -match '^(\d+)\.(\d+)$' -and $Matches[1] -eq $fixedBase) {
+                $status=if ([long]$Matches[2] -ge [long]$fixedUbr) {'FIX_BUILD_MET'} else {'BELOW_FIXED_BUILD'}
+                $evidence='Compared same Windows Server build family against explicit single vendor FixedBuild; patch activation not established.'
+            } else {$status='SERVICING_BRANCH_REVIEW';$evidence='FixedBuild and installed build family differ.'}
+        } else {$status='KB_OR_BRANCH_REVIEW';$evidence='No exact KB evidence; composite/missing build or Windows Server 2025 servicing branch requires review.'}
+    }
+    [pscustomobject]@{Status=$status;Evidence=$evidence}
+}
+function Get-ModernRuntimeAssessment($Runtime,$ReleaseIndex,[datetime]$AsOf) {
+    $status='RELEASE_DATA_UNAVAILABLE';$latest='';$end='';$channel=''
+    if ($Runtime.Version -match '^(\d+)\.(\d+)\.(\d+)$') {
+        $channel="$($Matches[1]).$($Matches[2])"
+        $match=@($ReleaseIndex.'releases-index' | Where-Object {$_.'channel-version' -eq $channel})
+        if ($ReleaseIndex -and $match.Count -eq 1) {
+            $latest=[string]$match[0].'latest-runtime';$end=[string]$match[0].'eol-date'
+            $date=[datetime]::MinValue
+            if ($match[0].'support-phase' -eq 'eol' -or ($end -match '^\d{4}-\d{2}-\d{2}$' -and [datetime]::TryParseExact($end,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date) -and $AsOf.Date -gt $date.Date)) {$status='OUT_OF_SUPPORT'}
+            elseif ($latest -match '^\d+\.\d+\.\d+$' -and $latest.StartsWith("$channel.")) {
+                $status=if ([version]$Runtime.Version -lt [version]$latest) {'UPDATE_AVAILABLE'} else {'LATEST_RECORDED_OR_NEWER'}
+            } else {$status='RELEASE_VERSION_REVIEW'}
+        } elseif ($ReleaseIndex) {$status='CHANNEL_NOT_LISTED'}
+    } else {$status='PRERELEASE_OR_VERSION_REVIEW'}
+    [pscustomobject]@{Channel=$channel;LatestRuntime=$latest;EndOfSupport=$end;Status=$status}
+}
+function Invoke-ExtendedAssessment {
+    param([object[]]$AuditDetails,[switch]$Enabled,[string[]]$Months,[string[]]$CvrfPaths,[string]$ReleasePath,[int]$Timeout=45)
+    $sources=New-Object 'System.Collections.Generic.List[object]';$rules=New-Object 'System.Collections.Generic.List[object]'
+    $cves=New-Object 'System.Collections.Generic.List[object]';$runtime=New-Object 'System.Collections.Generic.List[object]';$hosting=New-Object 'System.Collections.Generic.List[object]'
+    $index=$null
+    if ($Enabled) {
+        if (-not $Months.Count -and -not $CvrfPaths.Count) {$Months=@([datetime]::UtcNow.ToString('yyyy-MMM',[Globalization.CultureInfo]::InvariantCulture))}
+        $requested=@()
+        foreach ($month in @($Months | Sort-Object -Unique)) {
+            if ($month -notmatch '^\d{4}-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$') {$sources.Add([pscustomobject]@{Source=$month;Status='INVALID_MONTH';Detail='Expected yyyy-MMM.'});continue}
+            $requested+=@([pscustomobject]@{Location="https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/$month";Online=$true})
+        }
+        foreach ($path in @($CvrfPaths | Sort-Object -Unique)) {$requested+=@([pscustomobject]@{Location=$path;Online=$false})}
+        foreach ($request in $requested) {
+            try {
+                if ($request.Online) {
+                    $raw=(Invoke-WebRequest -UseBasicParsing -Uri $request.Location -Headers @{Accept='application/xml'} -TimeoutSec $Timeout -MaximumRedirection 0 -ErrorAction Stop).Content
+                } else {$raw=Get-Content -LiteralPath $request.Location -Raw -Encoding UTF8 -ErrorAction Stop}
+                $parsed=@(Read-MsrcCvrf -Content ([string]$raw) -Document $request.Location)
+                foreach ($r in $parsed) {$rules.Add($r)}
+                $sha=[Security.Cryptography.SHA256]::Create();try {$digest=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$raw))).Replace('-','').ToLowerInvariant()} finally {$sha.Dispose()}
+                $sources.Add([pscustomobject]@{Source=$request.Location;Status=if ($parsed.Count) {'SUCCESS'} else {'NO_MATCHING_ADVISORIES'};Detail="$($parsed.Count) product/fix records";SHA256=$digest;RetrievedUtc=[datetime]::UtcNow.ToString('o');Provenance=if ($request.Online) {'MICROSOFT_HTTPS'} else {'OPERATOR_SUPPLIED_FILE'}})
+            } catch {$sources.Add([pscustomobject]@{Source=$request.Location;Status='FAILED';Detail=$_.Exception.Message})}
+        }
+        # Offline CVRF mode is network-free unless the operator also supplies months.
+        $releaseUrl='https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json'
+        try {
+            if ($ReleasePath) {$index=Get-Content -LiteralPath $ReleasePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json}
+            elseif ($Months.Count) {$index=Invoke-RestMethod -Uri $releaseUrl -TimeoutSec $Timeout -MaximumRedirection 0 -ErrorAction Stop}
+            if ($index -and -not $index.'releases-index') {throw 'Invalid release index'}
+            $sources.Add([pscustomobject]@{Source=if ($ReleasePath) {$ReleasePath} else {$releaseUrl};Status=if ($index) {'SUCCESS'} else {'NOT_REQUESTED_OFFLINE'};Detail='.NET channel support and latest recorded runtime metadata'})
+        } catch {$index=$null;$sources.Add([pscustomobject]@{Source=if ($ReleasePath) {$ReleasePath} else {$releaseUrl};Status='FAILED';Detail=$_.Exception.Message})}
+    }
+    $catalog=@($rules.ToArray() | Sort-Object CVE,ProductID,KB,FixedBuild,Document -Unique)
+    foreach ($item in $AuditDetails) {
+        $d=$item.Data;$product=Get-MsrcServerProduct $d
+        foreach ($rt in @($d.ModernRuntimes | Where-Object {$_})) {
+            $a=Get-ModernRuntimeAssessment $rt $index ([datetime]::UtcNow)
+            $runtime.Add([pscustomobject]@{Target=$item.Target;Product=$rt.Product;Version=$rt.Version;Architecture=$rt.Architecture;Path=$rt.Path;Channel=$a.Channel;LatestRuntime=$a.LatestRuntime;EndOfSupport=$a.EndOfSupport;Status=$a.Status})
+        }
+        foreach ($b in @($d.HostingBundles | Where-Object {$_})) {$hosting.Add([pscustomobject]@{Target=$item.Target;Kind='HOSTING_BUNDLE';Name=$b.Name;Version=$b.Version;Path='';Status='INVENTORY_ONLY'})}
+        foreach ($m in @($d.AncmModules | Where-Object {$_})) {$hosting.Add([pscustomobject]@{Target=$item.Target;Kind='ANCM_MODULE';Name='ASP.NET Core Module';Version=$m.FileVersion;Path=$m.Path;Status='INVENTORY_ONLY'})}
+        # Emit exact mapped product rules; otherwise one explicit review per CVE, not a false PASS.
+        foreach ($group in @($catalog | Group-Object CVE)) {
+            $matched=@($group.Group | Where-Object {$product -and $_.ProductName -eq $product})
+            if (-not $matched.Count) {
+                $r=$group.Group[0]
+                $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity='Unknown';Product=$product;KB='';FixedBuild='';Status=if ($d.Overall -in @('REMOTE_FAILED','AUDIT_ERROR')) {'AUDIT_UNAVAILABLE'} else {'PRODUCT_MAPPING_REVIEW'};Evidence='No exact server-product match; review catalog, Framework/runtime applicability and servicing branch.';Document=$r.Document})
+                continue
+            }
+            foreach ($r in $matched) {
+                $a=Get-MsrcAssessment $d $r
+                $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity=$r.Severity;Product=$r.ProductName;KB=$r.KB;FixedBuild=$r.FixedBuild;Status=$a.Status;Evidence=$a.Evidence;Document=$r.Document})
+            }
+        }
+    }
+    $coverage=if (-not $Enabled) {'NOT_REQUESTED'} elseif (-not $catalog.Count) {'NO_CATALOG'} elseif (@($sources | Where-Object Status -in @('FAILED','INVALID_MONTH')).Count) {'PARTIAL'} else {'CATALOG_LOADED'}
+    [pscustomobject]@{Metadata=[pscustomobject]@{Status=$coverage;Sources=$sources.ToArray();AdvisoryCount=@($catalog | Select-Object -ExpandProperty CVE -Unique).Count;ProductRuleCount=$catalog.Count;Scope='Web stack advisory title selection; exact supported Windows Server product mapping only; runtime channel assessment independent.';RuntimeCoverage=@($AuditDetails | ForEach-Object {[pscustomobject]@{Target=$_.Target;Status=if ($_.Data.ModernRuntimeStatus) {$_.Data.ModernRuntimeStatus} else {'UNAVAILABLE'}}})};Catalog=$catalog;Assessments=$cves.ToArray();Runtimes=$runtime.ToArray();Hosting=$hosting.ToArray()}
+}
+
 # Optional controller-side network inventory. No credential attempts on discovered hosts.
 function Convert-DiscoveryIPv4Number([string]$Address) {
     if ($Address -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {throw "Invalid IPv4 address: $Address"}
@@ -1374,6 +1527,16 @@ if ($NetworkDiscovery) {
     ConvertTo-Json -InputObject $networkInventory -Depth 10 | Set-Content -Path (Join-Path $OutputDirectory 'NetworkDiscovery.json') -Encoding UTF8
     Write-Host "Network discovery: $($networkInventory.Metadata.Status); $(@($networkInventory.Hosts).Count) observed devices." -ForegroundColor Cyan
 }
+# Extended assessments run on the controller; no inventory is sent to Microsoft.
+$extended=Invoke-ExtendedAssessment -AuditDetails ($details.ToArray()) -Enabled:$MsrcAssessment -Months $MsrcMonth -CvrfPaths $MsrcCvrfPath -ReleasePath $DotNetReleaseIndexPath -Timeout $AdvisoryTimeoutSeconds
+$extendedJson=ConvertTo-Json -InputObject $extended -Depth 12
+$extendedJson | Set-Content -LiteralPath (Join-Path $OutputDirectory 'ExtendedAssessment.json') -Encoding UTF8
+foreach ($export in @(@{Name='CVEAssessment';Rows=$extended.Assessments;Header='Target,CVE,Title,Severity,Product,KB,FixedBuild,Status,Evidence,Document'},@{Name='MsrcCatalog';Rows=$extended.Catalog;Header='CVE,Title,ProductID,ProductName,Severity,KB,FixedBuild,Document,Revision,SourceStatus'},@{Name='ModernRuntimes';Rows=$extended.Runtimes;Header='Target,Product,Version,Architecture,Path,Channel,LatestRuntime,EndOfSupport,Status'},@{Name='HostingInventory';Rows=$extended.Hosting;Header='Target,Kind,Name,Version,Path,Status'})) {
+    $path=Join-Path $OutputDirectory ($export.Name+'.csv')
+    if (@($export.Rows).Count) {$export.Rows | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8}
+    else {$export.Header | Set-Content -LiteralPath $path -Encoding UTF8}
+}
+$extendedB64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($extendedJson))
 # Final local reports. No remote upload, external scripts, or network dependencies.
 # Base64 embeds the exact JSON safely: hostile hostnames, event text and paths are data,
 # never interpreted as HTML/JS. Export includes ALL targets and all detailed evidence.
@@ -1413,6 +1576,7 @@ const byId=id=>document.getElementById(id);
 function bytesFromBase64(id){return Uint8Array.from(atob(byId(id).textContent.trim()),c=>c.charCodeAt(0))}
 const data=JSON.parse(new TextDecoder("utf-8").decode(bytesFromBase64("summary-data")));
 const networkData=JSON.parse(new TextDecoder("utf-8").decode(bytesFromBase64("network-data")));
+const extendedData=JSON.parse(new TextDecoder("utf-8").decode(bytesFromBase64("extended-data")));
 const rows=Array.isArray(data)?data:[data];
 // Every exported summary field has a human-readable label, explanation and action.
 const fields={
@@ -2249,13 +2413,26 @@ function initDiscovery(){
  }
  filter.onchange=draw;osFilter.onchange=draw;query.oninput=draw;byId("downloadDiscovery").onclick=()=>download("NetworkDiscovery.json",bytesFromBase64("network-data"));draw();
 }
+function initExtended(){
+ const m=extendedData.Metadata;
+ byId("extendedMeta").textContent=m.Status+" | "+m.AdvisoryCount+" selected CVEs | "+m.ProductRuleCount+" product/fix entries";
+ byId("extendedSources").textContent=JSON.stringify(m,null,2);
+ byId("downloadExtended").onclick=()=>download("ExtendedAssessment.json",bytesFromBase64("extended-data"));
+ const configs=[["cve",extendedData.Assessments,["Target","CVE","Title","Severity","Product","KB","FixedBuild","Status","Evidence"]],["runtime",extendedData.Runtimes,["Target","Product","Version","Architecture","LatestRuntime","EndOfSupport","Status"]],["hosting",extendedData.Hosting,["Target","Kind","Name","Version","Path","Status"]]];
+ for(const [id,items,cols] of configs){
+  const list=Array.isArray(items)?items:[],head=byId(id+"Head"),body=byId(id+"Body"),query=byId(id+"Query");
+  const tr=el("tr");for(const c of cols)tr.append(el("th",c));head.append(tr);
+  function draw(){const q=query.value.toLowerCase();body.replaceChildren();let matches=list.filter(r=>!q||Object.values(r).some(v=>String(v??"").toLowerCase().includes(q)));const frag=document.createDocumentFragment();for(const r of matches.slice(0,2000)){const row=el("tr");for(const c of cols)row.append(el("td",String(r[c]??"—")));frag.append(row)}body.append(frag);byId(id+"Count").textContent=Math.min(matches.length,2000)+" of "+matches.length+" matching rows (full data in JSON/CSV)";}
+  query.oninput=draw;draw();
+ }
+}
 function init(){
  const status=byId("status"),metrics=byId("metrics");const counts=new Map();for(const r of rows){const key=r.Overall||"UNKNOWN";counts.set(key,(counts.get(key)||0)+1)}
  const total=el("button",undefined,"metric");total.dataset.filter="";total.append(el("strong",String(rows.length)),el("span","All targets"));total.onclick=()=>{status.value="";render()};metrics.append(total);
  for(const [key,n] of [...counts].sort((a,b)=>a[0].localeCompare(b[0]))){const option=el("option",key);option.value=key;status.append(option);const b=el("button",undefined,"metric");b.dataset.filter=key;b.append(el("strong",String(n)),el("span",key));b.title=stateInfo("Overall",key)[0];b.onclick=()=>{status.value=key;render()};metrics.append(b)}
  byId("query").addEventListener("input",render);status.addEventListener("change",render);byId("resetCols").onclick=()=>setVisible(defaults);byId("allCols").onclick=()=>setVisible(order);byId("downloadFull").onclick=()=>download("Details.json",bytesFromBase64("full-data"));byId("downloadFiltered").onclick=()=>download("Servers-filtered.json",JSON.stringify(selectedRows,null,2));byId("closeHelp").onclick=()=>{const d=byId("helpDialog");if(typeof d.close==="function")d.close();else d.removeAttribute("open")};
  byId("helpLang").onclick=toggleHelpLanguage;byId("helpLangTop").onclick=toggleHelpLanguage;
- renderColumns();render();initDiscovery();
+ renderColumns();render();initDiscovery();initExtended();
 }
 init();
 </script>
@@ -2270,6 +2447,7 @@ $body=@"
 <div id="servers"><table aria-label="Server audit results"><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
 <noscript><p>JavaScript is required for this offline dashboard. Open Servers.csv or Details.json for the same data.</p></noscript>
 </section>
+<section class="panel"><div class="top"><div><h2>MSRC and modern .NET — preview assessment</h2><p id="extendedMeta" class="meta"></p></div><button id="downloadExtended" type="button">Download extended JSON</button></div><p>Separate from the legacy three-CVE baseline. KB/build evidence does not establish activation or absence of compromise. Product mapping review and unknown are not PASS.</p><p dir="rtl" lang="fa">این بخش تکمیلی است و نتیجه سه آسیب‌پذیری قبلی را تغییر نمی‌دهد. اگر محصول یا شاخه به‌روزرسانی دقیقاً قابل تطبیق نباشد، ابزار نتیجه قطعی اعلام نمی‌کند. نصب وصله به معنی رفع آثار نفوذ قبلی نیست.</p><details><summary>Sources and coverage</summary><pre id="extendedSources" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto"></pre></details><h3>CVE assessments</h3><input class="search" id="cveQuery" aria-label="Search CVE assessments" placeholder="Search CVE assessments"><p class="count" id="cveCount"></p><div style="overflow:auto;max-height:55vh"><table><thead id="cveHead"></thead><tbody id="cveBody"></tbody></table></div><h3>Shared .NET runtimes</h3><input class="search" id="runtimeQuery" aria-label="Search Shared .NET runtimes" placeholder="Search Shared .NET runtimes"><p class="count" id="runtimeCount"></p><div style="overflow:auto;max-height:55vh"><table><thead id="runtimeHead"></thead><tbody id="runtimeBody"></tbody></table></div><h3>Hosting bundles and ANCM</h3><input class="search" id="hostingQuery" aria-label="Search Hosting bundles and ANCM" placeholder="Search Hosting bundles and ANCM"><p class="count" id="hostingCount"></p><div style="overflow:auto;max-height:55vh"><table><thead id="hostingHead"></thead><tbody id="hostingBody"></tbody></table></div></section>
 <section class="panel" id="discoverySection" hidden><div class="top"><div><h2>Network discovery — devices and audit coverage</h2><p class="meta" id="discoveryMeta"></p><p class="meta" id="discoveryScope"></p></div><button id="downloadDiscovery" type="button">Download discovery JSON</button></div>
 <p class="notice">Discovery is not a security audit. Names and MAC addresses may be stale or conflict; the details include sources and name candidates. An AD name match is not proof of domain membership; no match is not proof of workgroup membership. A device observed only in a cache or lease may be offline. Nonresponding addresses are not listed as offline. OS fingerprints are estimates; Windows-only is a display filter. All devices remain in the full discovery JSON and CSV.</p>
 <div class="toolbar"><input id="discoveryQuery" class="search" aria-label="Search discovered devices" placeholder="Search IP, host name or evidence"><select id="discoveryFilter" aria-label="Discovery filter"><option value="unaudited">No IP-matched audit result</option><option value="noad">No AD match</option><option value="unresolved">No AD match / unresolved identity</option><option value="all">All observed devices</option></select><select id="discoveryOSFilter" aria-label="Operating system filter"><option value="all">All operating systems</option><option value="windows">Windows only</option><option value="unknown">Unknown OS</option><option value="other">Other operating systems</option></select></div>
@@ -2283,6 +2461,7 @@ $body=@"
 <script id="summary-data" type="application/octet-stream">$summaryB64</script>
 <script id="full-data" type="application/octet-stream">$fullB64</script>
 <script id="network-data" type="application/octet-stream">$networkB64</script>
+<script id="extended-data" type="application/octet-stream">$extendedB64</script>
 $script
 "@
 ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.7-preview' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
