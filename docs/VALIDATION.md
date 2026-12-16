@@ -79,3 +79,7 @@ The workflow checks parsing and pure helper assertions; it does not run remote i
 ## v2.5 network discovery validation
 
 Run `./tests/Test-NetworkDiscovery.ps1` in Windows PowerShell 5.1 and PowerShell 7. Synthetic tests validate CIDR arithmetic, overlap/caps, AD name matching, Nmap XML success/error parsing and the runspace scheduler. Mocked provider fixtures also exercise the inventory pipeline, Nmap priority/failure fallback, AD unavailability, scoped DHCP/cache observations, identity conflicts and audit correlation; no actual network scans occur in CI. Pilot only authorized small subnets. Validate Nmap present/absent/failing, blocked ICMP, multiple interfaces, VPN explicit scope, stale cache/lease, no PTR, AD unavailable/partial, duplicate identity, DHCP/import errors, timeout, CSV/JSON and browser filters. No integration test of a real network has been performed by the CI workflow.
+
+## v2.6 OS classification
+
+Synthetic discovery tests exercise OS-family classification, Nmap OS XML, weak and competing matches, conflict handling and the mocked optional pass. Verify on an authorized small subnet with Nmap/Npcap present, absent and unprivileged; check that a Windows-only view never removes unknown hosts from exports. Real fingerprinting/browser integration is not exercised by synthetic CI.
