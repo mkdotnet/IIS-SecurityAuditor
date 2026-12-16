@@ -4,7 +4,7 @@
 
 Read-only by default PowerShell auditing for Windows patch compliance, IIS, ASP.NET and Active Directory estates.
 
-**Version 2.5 | CVE baseline: 2026-12-16 | Preview**
+**Version 2.6 | CVE baseline: 2026-12-16 | Preview**
 
 Designed for administrators managing multiple Windows servers, including hosts without IIS. Collects local or authenticated remote evidence and produces CSV, JSON and a self-contained HTML report. It does not exploit vulnerabilities, install updates, restart servers, recycle pools or change security settings.
 
@@ -32,6 +32,11 @@ Invoke-WebRequest -UseBasicParsing `
 git clone https://github.com/mkdotnet/IIS-SecurityAuditor.git
 cd IIS-SecurityAuditor
 ```
+
+### Recommended optional tools
+
+- [Nmap — official download](https://nmap.org/download.html): improves network discovery and enables optional OS fingerprinting.
+- [Npcap — official download](https://npcap.com/#download): needed for raw-packet features on Windows. Neither is required for basic auditing or installed automatically.
 
 ### Step 2 — Run the audit (both options)
 
@@ -132,7 +137,7 @@ The default output is `IIS-Audit-yyyyMMdd-HHmmss` under the current directory.
 
 A baseline PASS is not proof of no compromise, a supported OS lifecycle or universal patch compliance. A WUA success only covers updates offered by the configured source. WSUS synchronization, approvals, supersedence, product selection and policies affect coverage. Remote COM access can fail with 0x80070005; the script records incomplete scans. Module file versions describe backing files, not memory integrity. A non-running worker cannot be assessed. Findings are not a vulnerability count.
 
-Version 2.5 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
+Version 2.6 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
 
 ## Documentation
 
@@ -201,3 +206,20 @@ Copy Audit-IISSecurity.ps1 to the target Windows server, review its source, then
 ```
 
 Local execution targets only the current computer. The WUA reboot flag is queried directly on the host; WinRM-specific COM restrictions do not apply, although other local WUA errors may still occur. Do not specify -LocalWuaCollector: no temporary remote task is needed. The full online update search requires access to the configured update source. Reports are generated locally; the HTML dashboard can be opened offline in a modern browser, including on another authorized management computer if the server has no browser (omit -OpenReport in that case). Protect transferred reports as confidential. No updates are installed and no reboot is initiated.
+
+## Optional operating-system detection (v2.6)
+
+```powershell
+# Replace the example CIDR with an authorized organizational network.
+.\Audit-IISSecurity.ps1 -AllDomainServers -FastOnly -NetworkDiscovery -DiscoveryCidr '10.20.1.0/24' -DiscoveryOSDetection -DiscoveryWindowsOnly -OpenReport
+```
+
+`-DiscoveryOSDetection` enables a separate, optional Nmap OS fingerprinting pass on responsive, scoped devices without authenticated OS evidence or recorded identity conflicts. It requires `-NetworkDiscovery`. It needs an installed Nmap, suitable Npcap/raw-packet access and usually elevated execution on Windows. The pass uses a bounded TCP port sample and OS detection, not NSE or application authentication; it may generate IDS/network logs. It processes at most 256 eligible IPs per run, with parallelism capped at 16 and its own time budget of DiscoveryTimeoutSeconds. Use smaller authorized CIDRs when necessary.
+
+Without Nmap, classification still uses existing audit, AD and imported inventory evidence; no unsupported OS guess is made based solely on a port or TTL. AD/import data can be stale. Nmap match accuracy is a fingerprint similarity score, not a probability or confirmed OS version. Results with accuracy below 85 do not establish a family; matches within five points from different families or conflicts with existing family evidence are classified Unknown. An authenticated identity without recorded conflict is VERIFIED; strong Nmap matches are HIGH, other accepted matches MEDIUM, AD MEDIUM, imported inventory LOW.
+
+`-DiscoveryWindowsOnly` sets the initial operating-system filter in the HTML and limits the discovery console table to Windows. It also requires `-NetworkDiscovery`, but does not require active OS fingerprinting. It never removes Linux, Unknown or other devices from NetworkDiscovery.csv or NetworkDiscovery.json and does not change security audit targets. Use All operating systems / Unknown OS / Other operating systems to recover the full view. The existing AD/audit-coverage filter remains independent.
+
+Additional fields: OSFamily, OperatingSystem, OSConfidence, OSDetectionSource, OSIdentityConflict, OSDetectionStatus, NmapMatchAccuracy and OSCandidates. Exact OS build is not inferred from fingerprints. Review Unknown devices separately; they may include Windows systems.
+
+Recommended optional tools: [Nmap — official download](https://nmap.org/download.html), [Npcap — official download](https://npcap.com/#download). Nmap is not bundled or installed automatically. [OS detection reference](https://nmap.org/book/man-os-detection.html).
