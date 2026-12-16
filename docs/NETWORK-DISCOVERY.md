@@ -1,4 +1,4 @@
-# Network Discovery (v2.5)
+# Network Discovery (v2.6)
 
 ## Purpose and authorization
 
@@ -98,3 +98,20 @@ Protect discovery CSV/JSON and embedded HTML as sensitive infrastructure data. N
 - Windows DHCP lease query: https://learn.microsoft.com/en-us/powershell/module/dhcpserver/get-dhcpserverv4lease
 - DNS client: https://learn.microsoft.com/en-us/powershell/module/dnsclient/resolve-dnsname
 - AD computer query: https://learn.microsoft.com/en-us/powershell/module/activedirectory/get-adcomputer
+
+## Optional operating-system detection (v2.6)
+
+```powershell
+# Replace the example CIDR with an authorized organizational network.
+.\Audit-IISSecurity.ps1 -AllDomainServers -FastOnly -NetworkDiscovery -DiscoveryCidr '10.20.1.0/24' -DiscoveryOSDetection -DiscoveryWindowsOnly -OpenReport
+```
+
+`-DiscoveryOSDetection` enables a separate, optional Nmap OS fingerprinting pass on responsive, scoped devices without authenticated OS evidence or recorded identity conflicts. It requires `-NetworkDiscovery`. It needs an installed Nmap, suitable Npcap/raw-packet access and usually elevated execution on Windows. The pass uses a bounded TCP port sample and OS detection, not NSE or application authentication; it may generate IDS/network logs. It processes at most 256 eligible IPs per run, with parallelism capped at 16 and its own time budget of DiscoveryTimeoutSeconds. Use smaller authorized CIDRs when necessary.
+
+Without Nmap, classification still uses existing audit, AD and imported inventory evidence; no unsupported OS guess is made based solely on a port or TTL. AD/import data can be stale. Nmap match accuracy is a fingerprint similarity score, not a probability or confirmed OS version. Results with accuracy below 85 do not establish a family; matches within five points from different families or conflicts with existing family evidence are classified Unknown. An authenticated identity without recorded conflict is VERIFIED; strong Nmap matches are HIGH, other accepted matches MEDIUM, AD MEDIUM, imported inventory LOW.
+
+`-DiscoveryWindowsOnly` sets the initial operating-system filter in the HTML and limits the discovery console table to Windows. It also requires `-NetworkDiscovery`, but does not require active OS fingerprinting. It never removes Linux, Unknown or other devices from NetworkDiscovery.csv or NetworkDiscovery.json and does not change security audit targets. Use All operating systems / Unknown OS / Other operating systems to recover the full view. The existing AD/audit-coverage filter remains independent.
+
+Additional fields: OSFamily, OperatingSystem, OSConfidence, OSDetectionSource, OSIdentityConflict, OSDetectionStatus, NmapMatchAccuracy and OSCandidates. Exact OS build is not inferred from fingerprints. Review Unknown devices separately; they may include Windows systems.
+
+Recommended optional tools: [Nmap — official download](https://nmap.org/download.html), [Npcap — official download](https://npcap.com/#download). Nmap is not bundled or installed automatically. [OS detection reference](https://nmap.org/book/man-os-detection.html).
