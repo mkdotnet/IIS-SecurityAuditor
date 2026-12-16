@@ -19,3 +19,9 @@ jobs:
       - name: Dashboard contract and JavaScript syntax
         shell: powershell
         run: .\tests\Test-Dashboard.ps1
+      - name: Network discovery synthetic tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\Test-NetworkDiscovery.ps1
+      - name: Network discovery synthetic tests (PowerShell 7)
+        shell: pwsh
+        run: .\tests\Test-NetworkDiscovery.ps1
