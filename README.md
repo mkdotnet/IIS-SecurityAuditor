@@ -2,7 +2,7 @@
 
 Read-only by default PowerShell auditing for Windows patch compliance, IIS, ASP.NET and Active Directory estates.
 
-**Version 2.2 | CVE baseline: 2026-12-16 | Preview**
+**Version 2.3 | CVE baseline: 2026-12-16 | Preview**
 
 Designed for administrators managing multiple Windows servers, including hosts without IIS. Collects local or authenticated remote evidence and produces CSV, JSON and a self-contained HTML report. It does not exploit vulnerabilities, install updates, restart servers, recycle pools or change security settings.
 
@@ -74,7 +74,7 @@ The default output is `IIS-Audit-yyyyMMdd-HHmmss` under the current directory.
 
 | File | Contents |
 | --- | --- |
-| Report.html | Filterable server summary |
+| Report.html | Interactive offline dashboard with selectable columns, help and JSON downloads |
 | Servers.csv | One summary per target, including failed remoting |
 | MissingUpdates.csv | Updates offered by the configured source |
 | Files.csv | Framework/GAC System.Web file evidence |
@@ -89,7 +89,7 @@ The default output is `IIS-Audit-yyyyMMdd-HHmmss` under the current directory.
 
 A baseline PASS is not proof of no compromise, a supported OS lifecycle or universal patch compliance. A WUA success only covers updates offered by the configured source. WSUS synchronization, approvals, supersedence, product selection and policies affect coverage. Remote COM access can fail with 0x80070005; the script records incomplete scans. Module file versions describe backing files, not memory integrity. A non-running worker cannot be assessed. Findings are not a vulnerability count.
 
-Version 2.2 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
+Version 2.3 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
 
 ## Documentation
 
@@ -111,7 +111,7 @@ MIT — see [LICENSE](LICENSE). Use only on systems you own or are authorized to
 
 The security patch restart chronology and general pending-reboot indicators are assessed independently.
 
-- `SecurityPatchRestartStatus`: compares Windows and .NET component installation evidence with the last boot. Exact timestamps are exported in UTC; QFE date-only evidence is local and is not labeled exact.
+- `SecurityPatchRestartStatus`: compares Windows and .NET component installation evidence with the last boot. Display timestamps use target-local Windows time to the minute. Full UTC values remain in separate machine-readable fields. QFE date-only evidence has no inferred time.
 - `GeneralRebootStatus`: records whether any available general reboot indicator is positive.
 - `WuaRebootStatus` and `RebootEvidenceCoverage`: distinguish a successful WUA probe from restricted or incomplete access. WinRM access denied (0x80070005) is reported as `UNAVAILABLE_REMOTE`, not as a negative reboot flag.
 - `PendingReboot`: True for positive/review evidence; False only when all general reboot probes succeed and no pending evidence is detected; blank when those probes are incomplete and no positive evidence exists.
@@ -126,3 +126,17 @@ Default collection does not register scheduled tasks. For an explicitly authoriz
 This optional probe is for the reboot flag only, not a workaround for WUA update search/history failures. It does not install updates or reboot the host. It registers and starts a unique task, then attempts cleanup in a finally block; review cleanup status and check for orphan tasks if the scan is interrupted. See [operations](docs/OPERATIONS.md) and [report semantics](docs/REPORTS.md).
 
 Regression assertions: `powershell.exe -NoProfile -File .\tests\Test-RestartEvidence.ps1`. The assertions exercise the pure evidence helpers without executing a server audit. Windows integration validation remains required.
+
+## Interactive dashboard (v2.3)
+
+Open Report.html locally in a modern browser. It works offline and requires JavaScript, but no network or external scripts.
+
+- Initially shows 12 essential columns: target, overall, build, three CVE results, patch restart, general reboot, reboot coverage, online scan status, missing security updates and high-severity findings.
+- Choose columns expands a checklist of every summary field. Essential columns restores the default layout; Show all columns reveals all available evidence.
+- Click a column name to sort, and a status card or the status selector to filter. Search covers all summary fields, including hidden columns.
+- Click the ? button beside any column or status to see its meaning and recommended action.
+- Download full JSON exports all detailed evidence, including hidden columns and filtered-out targets. Download filtered JSON exports complete summary rows of matching targets, irrespective of column visibility. No data leaves the browser.
+- Date display: target-local YYYY-MM-DD HH:mm; date-only QFE remains YYYY-MM-DD. Windows TimeZone and scan offset are selectable. Full UTC timestamps are preserved for machine processing. AD does not define a single time zone; hosts must use the intended domain time-zone policy.
+- Direct WUA COM result is separate from the final probe. A successful optional local probe does not leave a misleading access-denied warning in Notes.
+
+The HTML now embeds full detailed evidence. Treat the HTML itself as sensitive, even if columns are hidden. The standalone CSV/JSON files remain available.
