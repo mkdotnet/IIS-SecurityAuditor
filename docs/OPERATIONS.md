@@ -81,3 +81,9 @@ Get-ScheduledTask -TaskName 'IIS-SecurityAuditor-Wua-*'
 A blank PendingReboot value means coverage was incomplete and no positive/review evidence was observed. It does not mean False. `-FastOnly` skips the full update search, not evidence collection. Pilot the new version on a small set before increasing concurrency; allow extra time for CBS fallbacks and the optional task.
 
 Microsoft reference: https://learn.microsoft.com/en-us/windows/win32/wua_sdk/using-wua-from-a-remote-computer
+
+## v2.3 dashboard operation
+
+Open Report.html in a modern browser with JavaScript enabled; internet access is not needed. Choose columns to reveal diagnostics and detailed timestamp fields, and use ? help beside headers/states. Full JSON exports every detailed target; filtered JSON exports matching complete summary records. Treat the HTML itself as confidential because it contains embedded detailed evidence. Check each server's Windows TimeZone if local clocks differ.
+
+For WUA diagnostics, inspect WuaRebootStatus, WuaRebootSource, LocalWuaCleanup and WuaDirectStatus together. A successful local task supersedes the expected direct access-denied warning, without discarding its separate diagnostic field. An unsuccessful local task still needs review. No DCOM or UAC change is implied.
