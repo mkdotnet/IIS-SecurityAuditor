@@ -2,6 +2,9 @@
 
 ## 2.3 — 2026-12-16
 
+### Documentation
+- Added explicit standalone/workgroup instructions in English and Persian, including quick/full/threat-triage local commands and local WUA behavior.
+
 ### Added
 - Offline HTML dashboard with 12 essential default columns, selectable full summary schema, sorting, search across hidden fields, status filters and presets.
 - Per-column and per-status interactive explanations and recommended actions.
