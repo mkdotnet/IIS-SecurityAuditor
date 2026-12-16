@@ -11,3 +11,5 @@ This is a defensive, read-only Windows/IIS audit project. Preserve Windows Power
 - Update README, relevant docs and CHANGELOG for user-visible changes.
 
 Preserve v2.2 default non-mutating operation. The opt-in local WUA collector is a narrow exception for temporary task registration/cleanup to read the reboot flag; do not broaden it to arbitrary execution, installation, or permanent persistence. Run Test-RestartEvidence.ps1 when modifying evidence helpers. Keep partial coverage and parent KB corroboration explicit.
+
+For report changes, preserve all detailed export fields, use safe DOM text construction, and never execute target-provided text. Keep raw UTC chronology separate from target-local minute presentation. Hidden columns are not redaction. Maintain the field/status help catalog and run the dashboard contract check.
