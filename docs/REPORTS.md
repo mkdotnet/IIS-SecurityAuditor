@@ -53,7 +53,7 @@ Handle exports as confidential. Redact examples before sharing; spreadsheet appl
 | LocalWuaCleanup | NOT_REQUESTED, NOT_NEEDED, NOT_CREATED, REMOVED, FAILED or PENDING (interrupted probe) |
 | WorkerRestartStatus | REVIEW, NO_OLDER_WORKER_OBSERVED, NOT_APPLICABLE, UNVERIFIED or NOT_CHECKED |
 | CBSRebootPending, WindowsUpdateRebootRequired, PendingFileRenameOperations, CBSPackagesPending | Boolean observations; blank means unknown |
-| WindowsPatchInstalledAt / DotNetPatchInstalledAt | UTC ISO 8601 for exact evidence; local yyyy-MM-dd for date-only QFE |
+| WindowsPatchInstalledAt / DotNetPatchInstalledAt | Target-local yyyy-MM-dd HH:mm for exact evidence; local yyyy-MM-dd for date-only QFE |
 | WindowsPatchTimePrecision / DotNetPatchTimePrecision | EXACT, DATE_ONLY or UNKNOWN |
 | DotNetParentKB / DotNetComponentKB | Offering KB (if mapped) and installed-framework-specific baseline KB |
 | InstallEvidence / InstallEvidenceSource | Matched KB, source, timestamp and precision |
@@ -62,3 +62,13 @@ Handle exports as confidential. Redact examples before sharing; spreadsheet appl
 `PendingReboot` remains a compatibility roll-up: True for positive general, chronology or older-worker review indicators; False only if no such indicators and general coverage is complete; blank for incomplete general coverage with no positive/review evidence. Review the separate chronology and worker fields even if False. `BASELINE_PASS_ONLY` may coexist with partial general reboot coverage because it is explicitly a baseline-only result; `PASS_CONFIGURED_SOURCE` additionally requires complete general reboot coverage. Neither certifies absence of compromise.
 
 Parent event/history evidence is accepted only when the component KB is independently corroborated by QFE or an installed CBS package. Exact evidence older than the component QFE date is excluded. The newest eligible exact installation timestamp wins; when no exact evidence is available, QFE can establish calendar-date ordering but not a same-day ordering. CBS timestamp fallback matches installed package identities containing the KB; not all cumulative package identities expose a KB, so absence remains inconclusive. Supersedence is not inferred solely from chronology.
+
+## Dashboard and time display (v2.3)
+
+The default table shows essential triage fields only. Expand Choose columns to add or remove any summary field (Server stays visible). Use the two preset buttons to restore essential columns or show all. Column headers sort; status cards, status dropdown and search filter the target rows. Each header and state includes a ? explanation and recommended action. The interpretation/limitations text is collapsed below the table.
+
+Full JSON downloads all detailed target records, not only visible rows or columns. Filtered JSON downloads all summary properties of the current matching rows. Both are generated locally from embedded data without a server or external service. Hidden columns are not redaction. HTML is confidential.
+
+Human timestamps (LastBoot, ScanTimeLocal, WindowsPatchInstalledAt, DotNetPatchInstalledAt and worker Started) use each target's Windows time zone, with minute precision. Exact raw UTC fields (LastBootUtc, ScanTimeUtc, WindowsPatchInstalledAtUtc, DotNetPatchInstalledAtUtc and StartedUtc) preserve precise machine evidence. Date-only values never receive an invented time. For hosts in different time zones, compare UTC fields. TimeZoneOffset records offset at scan, not at every historical event. A remote-failed target has no verified target-local time.
+
+WuaDirectStatus / WuaDirectError preserve the initial COM diagnostic. WuaRebootStatus / WuaRebootSource report the final result. If local fallback succeeds, Notes no longer repeats the original expected access-denied error. If it fails, Notes reports the final failure and direct status. HighFindingsCount counts High findings independently of the Overall precedence; it does not count confirmed incidents.
