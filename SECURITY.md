@@ -25,3 +25,7 @@ Reports can reveal hostnames, installed software, application paths, patch gaps 
 The default audit does not register tasks. The explicitly selected -LocalWuaCollector option does register/start a temporary Local SYSTEM task on a remote target using existing administrative authorization, only to read the WUA reboot flag. It attempts cleanup and reports the result; forced termination can leave an on-demand task. Use only under approved change control. Do not change DCOM/UAC/firewall policies to force COM access. This option never authorizes update installation or a reboot.
 
 Version 2.3 HTML embeds all detailed JSON for offline downloads. Hiding columns or filtering the report does not remove data. Treat HTML, downloaded JSON and CSV as confidential. Do not upload unredacted reports to public issues. Report rendering uses text-only DOM construction and base64-encoded data.
+
+## Optional network discovery
+
+Use NetworkDiscovery only for authorized networks. Explicit DiscoveryCidr is strongly recommended on multi-interface/VPN controllers. Automatic scope is limited to private configured adapter subnets and a bounded address budget; routing tables do not expand scope. Discovery makes ordinary network probes and may generate logs, but does not authenticate to discovered devices, run NSE/exploit scripts, alter target configuration or install tools. Verify trusted Nmap executable and optional DHCP authorization. NetworkDiscovery JSON/CSV and embedded report metadata (including route/IP/MAC data) are confidential.
