@@ -16,3 +16,6 @@ jobs:
       - name: Restart evidence regression assertions
         shell: powershell
         run: .\tests\Test-RestartEvidence.ps1
+      - name: Dashboard contract and JavaScript syntax
+        shell: powershell
+        run: .\tests\Test-Dashboard.ps1
