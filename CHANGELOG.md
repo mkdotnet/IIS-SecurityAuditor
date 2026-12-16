@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.7-preview — 2026-12-16
+
+### Added
+- Opt-in data-driven MSRC CVRF XML normalization and per-product vendor-fix assessments with online monthly retrieval and offline file input.
+- Conservative Windows Server/Framework/runtime product correlation, explicit review outcomes for uncertain applicability, KB/servicing conflicts and composite or SDK versions.
+- Modern .NET/ASP.NET Core shared runtime inventory, channel patch/EOL assessment using official release-index metadata, Hosting Bundle and ANCM inventory.
+- Independent extended CSV/JSON and searchable offline HTML with bilingual help, source coverage and provenance.
+- Bounded read-only December 15 campaign hash, task-name and Defender detection triage in ThreatHunt.
+- Synthetic tests on Windows PowerShell 5.1 and PowerShell 7, separate live official metadata smoke test and manual acceptance guide.
+
+### Preview boundaries
+- Legacy three-CVE Overall retained for comparison. No blanket CVE pass from absent data. Exact ANCM/package/self-contained coverage and full servicing/supersedence mapping still require validation. User approval required before merge.
+
+
 ## 2.6 — 2026-12-16
 
 ### Added
