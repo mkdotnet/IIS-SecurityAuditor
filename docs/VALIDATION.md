@@ -63,9 +63,15 @@ The workflow checks parsing and pure helper assertions; it does not run remote i
 ## v2.3 report validation
 
 - Verify timestamp formatting with the pure regression suite: exact target-local minute display, raw UTC retained, date-only evidence unchanged.
-- Verify every CSV summary field has column help and the default set has 12 fields.
+- Verify every CSV summary field has column help and the default set has 13 fields.
 - Parse the embedded dashboard JavaScript using Node.js --check (CI; no server audit).
 - Manual browser pilot: open Report.html offline; sort, filter, search hidden fields, toggle columns, restore presets, open/close header and status help; verify no matching-row state.
 - Download full JSON and compare with Details.json. Filtered download must retain all summary properties for matching rows. Check both downloads with Unicode and hostile markup-like text in synthetic data; no text should execute.
 - Compare target-local times to Get-Date and LastBootUpTime on the target. For cross-zone comparisons inspect raw UTC fields.
 - Verify successful local WUA fallback removes the obsolete direct COM note but retains WuaDirectStatus; unsuccessful fallback is still reported.
+
+## v2.4 validation
+
+- Dashboard contract test verifies that every English column and enumerated state has a Persian explanation and recommended action, and IPv4 is in the 13-column default preset.
+- Browser pilot: open column and status help, switch languages within the dialog, check right-to-left prose and unchanged English titles/codes; close and open another dialog to verify the preference remains active.
+- Windows pilot: compare IP inventory to local Win32_NetworkAdapterConfiguration IPEnabled=True; test multiple IPv4 addresses, IPv6, loopback/unspecified exclusion, and collection failure. Confirm IP fields in CSV/full and filtered JSON. No IP inferred for REMOTE_FAILED targets.
