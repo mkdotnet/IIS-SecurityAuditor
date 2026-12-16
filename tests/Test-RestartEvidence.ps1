@@ -18,9 +18,9 @@ function Assert-Equal($Actual,$Expected,[string]$Label) {
     $script:count++
 }
 # Synthetic fixtures; local dates intentionally avoid timezone assumptions.
-$boot=[datetime]'2026-12-13T12:18:03'
-$event=[pscustomobject]@{TimeCreated=[datetime]'2026-12-09T21:41:58';Text='Installation Successful: .NET update (KB5139776)';Source='SYSTEM_EVENT19'}
-$qfe=[pscustomobject]@{HotFixID='KB5137287';InstalledOn=[datetime]'2026-12-09'}
+$boot=[datetime]'2026-12-20T14:00:00'
+$event=[pscustomobject]@{TimeCreated=[datetime]'2026-12-17T10:00:00';Text='Installation Successful: .NET update (KB5139776)';Source='SYSTEM_EVENT19'}
+$qfe=[pscustomobject]@{HotFixID='KB5137287';InstalledOn=[datetime]'2026-12-17'}
 $parent=Get-DotNetParentKB 20348 'KB5137287'
 Assert-Equal $parent 'KB5139776' 'Server 2022 .NET 4.8 parent'
 Assert-Equal (Get-DotNetParentKB 20348 'KB5137284') 'KB5139776' 'Server 2022 .NET 4.8.1 parent'
@@ -35,11 +35,11 @@ Assert-Equal $p.Source 'SYSTEM_EVENT19' 'System log source'
 Assert-Equal $p.Precision 'EXACT' 'Parent event precision'
 $p=Resolve-PatchChronology -KB 'KB5137287' -ParentKB $parent -Events @($event) -Boot $boot
 Assert-Equal $p.Status 'UNVERIFIED' 'Parent alone cannot prove component chronology'
-$op=[pscustomobject]@{TimeCreated=[datetime]'2026-12-14T10:00:00';Text='Update KB5137287';Source='OPERATIONAL_EVENT19'}
+$op=[pscustomobject]@{TimeCreated=[datetime]'2026-12-21T10:00:00';Text='Update KB5137287';Source='OPERATIONAL_EVENT19'}
 $p=Resolve-PatchChronology -KB 'KB5137287' -ParentKB $parent -Events @($event,$op) -Qfe @($qfe) -Boot $boot
 Assert-Equal $p.Status 'RESTART_REQUIRED' 'Latest successful event after boot'
 Assert-Equal $p.Source 'OPERATIONAL_EVENT19' 'Operational source'
-$oldParent=[pscustomobject]@{TimeCreated=[datetime]'2026-12-08T10:00:00';Text='KB5139776';Source='SYSTEM_EVENT19'}
+$oldParent=[pscustomobject]@{TimeCreated=[datetime]'2026-12-16T10:00:00';Text='KB5139776';Source='SYSTEM_EVENT19'}
 $p=Resolve-PatchChronology -KB 'KB5137287' -ParentKB $parent -Events @($oldParent) -Qfe @($qfe) -Boot $boot
 Assert-Equal $p.Status 'DATE_ONLY_BEFORE_BOOT' 'Ignore event older than component QFE date'
 Assert-Equal $p.Precision 'DATE_ONLY' 'Date-only fallback'
