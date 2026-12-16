@@ -10,10 +10,36 @@ Designed for administrators managing multiple Windows servers, including hosts w
 
 Review the source before running it with administrative privileges. Use 64-bit Windows PowerShell 5.1 on Windows.
 
+### Download (Git is not required)
+
+[Download the PowerShell script directly](https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1) (save as `Audit-IISSecurity.ps1`) or [download the entire project as ZIP](https://github.com/mkdotnet/IIS-SecurityAuditor/archive/refs/heads/main.zip) and extract it.
+
+Alternatively, download the standalone script into your current directory with Windows PowerShell 5.1:
+
+```powershell
+Invoke-WebRequest -UseBasicParsing `
+    -Uri 'https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1' `
+    -OutFile '.\Audit-IISSecurity.ps1'
+```
+
+Review the downloaded script before executing it with administrative privileges. For a trusted, reviewed copy:
+
+```powershell
+Unblock-File .\Audit-IISSecurity.ps1
+```
+
+If Git is installed, cloning is also supported:
+
 ```powershell
 git clone https://github.com/mkdotnet/IIS-SecurityAuditor.git
 cd IIS-SecurityAuditor
-Unblock-File .\Audit-IISSecurity.ps1
+```
+
+The direct script and ZIP links track the latest main branch, not an immutable versioned release. To update a standalone copy, download it again and review the changes. If GitHub access is blocked on the target server, download from an authorized management computer and transfer the file securely.
+
+### Run
+
+```powershell
 
 # Local, urgent baseline assessment (no online WUA search)
 .\Audit-IISSecurity.ps1 -Local -FastOnly -OpenReport
