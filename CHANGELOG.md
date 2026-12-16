@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.5 — 2026-12-16
+
+### Added
+- Opt-in NetworkDiscovery with explicit IPv4 CIDRs or bounded automatic private adapter subnets, route/interface metadata, and configurable concurrency/address/time budgets.
+- Nmap host discovery priority when installed; native bounded ICMP/TCP fallback, ARP/neighbor cache, system reverse/forward resolver, NetBIOS fallback, AD correlation, optional authorized Windows DHCP and imported management CSV.
+- Evidence-based device identity, confidence/source, name conflict, online observation, AD-match status and independent audit coverage. No automatic logins or security audit of newly discovered devices.
+- Separate NetworkDiscovery.csv/JSON and interactive HTML section; existing security audit result meaning preserved.
+- Synthetic regression tests under Windows PowerShell 5.1 and PowerShell 7, method/operations guides and Persian README.
+
+### Limitations
+- Active discovery is IPv4 only; routed/VPN scopes must be explicitly authorized. Provider data can be stale, name resolution incomplete, and silent devices undiscovered. No direct MikroTik, SNMP, Linux management or vCenter connectors; optional CSV import is supported. Actual Windows/network/browser integration still requires pilot validation.
+
+
 ## 2.4.1 — 2026-12-16
 
 ### Improved
