@@ -1,0 +1,42 @@
+# Validation checklist
+
+## Automated syntax check
+
+```powershell
+.\tests\Test-Syntax.ps1
+```
+
+This uses the PowerShell AST parser without executing the auditor. A clean parse does not validate remote COM, permissions, report content or patch logic.
+
+## Windows lab acceptance matrix
+
+Use authorized disposable or snapshotted systems. Record exact OS build, edition, Framework release, KB state, boot time and expected results independently of the auditor.
+
+| Case | Expected observation |
+| --- | --- |
+| Server 2022 with 4.8 and 4.8.1 | Correct runtime family and branch evidence |
+| Server 2025 standard and relevant Hotpatch variant | Branch-specific Windows evidence, no unjustified PASS |
+| Older or unknown Windows build | General inventory proceeds; baseline remains reviewable |
+| IIS absent | Inventory retained; IIS-specific checks not applicable |
+| IIS with inactive worker | No active worker status |
+| 32-bit and 64-bit IIS worker | Module evidence or explicit partial coverage |
+| Baseline missing / installed / superseded | Compare verdict to vendor data and file manifests |
+| Pending restart | Evidence surfaced; no automatic restart |
+| WinRM unreachable or access denied | Failed target retained |
+| WUA COM denied or offline | Error or incomplete status, not clean scan |
+| Hidden security update | Included if offered by configured source |
+| Mixed findings and pending reboot | Review detailed findings regardless of Overall priority |
+| Large host set / batch timeout | Each target accounted for; snapshots retained |
+| Long notes and paths | HTML usable with horizontal scroll and expanded notes |
+
+## Acceptance steps
+
+1. Run syntax checks on Windows PowerShell 5.1.
+2. Execute local FastOnly on a test host, compare to independent Get-HotFix, Registry Release, file versions and system build.
+3. Run local full scan; compare update source and WUA results with administrative tooling.
+4. Run remote pilot; compare local vs remote evidence and record differences.
+5. Check every report file, target count, redaction behavior and HTML usability.
+6. Test low privileges and network failure. Confirm no privileged changes, update installs or restart occur.
+7. Record results with sanitized evidence and the exact Git commit.
+
+The repository does not claim that these tests have already passed.

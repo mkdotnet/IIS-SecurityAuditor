@@ -1,0 +1,11 @@
+# Repository guidance
+
+This is a defensive, read-only Windows/IIS audit project. Preserve Windows PowerShell 5.1 compatibility and the existing CLI unless an explicit migration is requested.
+
+- Never introduce update installation, restart, configuration modification, credential collection or exploit probes into the audit path.
+- Keep baseline source provenance, servicing-branch applicability and unknown states explicit. Do not equate missing evidence with a safe system.
+- Keep the remote worker self-contained or provide a tested distribution mechanism.
+- Do not commit generated audit folders, real server lists, reports, secrets or customer data. Use synthetic examples only.
+- Review status precedence, error paths, coverage, output escaping and compatibility when changing code.
+- Run tests/Test-Syntax.ps1; distinguish syntax checks from actual Windows integration testing.
+- Update README, relevant docs and CHANGELOG for user-visible changes.

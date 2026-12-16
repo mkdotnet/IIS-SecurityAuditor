@@ -1,0 +1,23 @@
+# Audit output contains infrastructure and security data
+IIS-Audit-*/
+reports/
+output/
+artifacts/
+*.csv
+Details.json
+Report.html
+hosts.txt
+Servers.txt
+*.log
+*.evtx
+*.etl
+*.pfx
+*.p12
+*.pem
+*.key
+.env
+.env.*
+*.local.json
+*.zip
+.vscode/
+.idea/
