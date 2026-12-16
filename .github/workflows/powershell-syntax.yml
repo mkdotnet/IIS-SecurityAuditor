@@ -25,3 +25,9 @@ jobs:
       - name: Network discovery synthetic tests (PowerShell 7)
         shell: pwsh
         run: .\tests\Test-NetworkDiscovery.ps1
+      - name: MSRC and runtime synthetic tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\Test-MsrcAssessment.ps1
+      - name: MSRC and runtime synthetic tests (PowerShell 7)
+        shell: pwsh
+        run: .\tests\Test-MsrcAssessment.ps1
