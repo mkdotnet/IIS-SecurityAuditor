@@ -8,6 +8,16 @@ Read-only by default PowerShell auditing for Windows patch compliance, IIS, ASP.
 
 Designed for administrators managing multiple Windows servers, including hosts without IIS. Collects local or authenticated remote evidence and produces CSV, JSON and a self-contained HTML report. It does not exploit vulnerabilities, install updates, restart servers, recycle pools or change security settings.
 
+## v2.7 preview — MSRC and modern .NET
+
+The experimental data-driven engine is on the preview branch. Keep the existing three-CVE baseline for comparison; new assessment data is independent. See [MSRC assessment guide](docs/MSRC-ASSESSMENT.md).
+
+```powershell
+.\Audit-IISSecurity.ps1 -Local -FastOnly -MsrcAssessment -MsrcMonth '2026-Dec' -OpenReport
+```
+
+Download the [preview script](https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/msrc-cve-engine-v2.7/Audit-IISSecurity.ps1) or [preview ZIP](https://github.com/mkdotnet/IIS-SecurityAuditor/archive/refs/heads/msrc-cve-engine-v2.7.zip) for PR testing, not the main-branch script. Optional ThreatHunt includes December 15 campaign indicators. Real Windows and live-source validation are separate acceptance requirements.
+
 ## Quick Start
 
 Use 64-bit Windows PowerShell 5.1. Choose **either Option A or Option B**, then continue to Step 2. Git is not required.
