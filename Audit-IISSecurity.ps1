@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  Version 2.3 | Windows patch and IIS security audit, baseline 2026-12-16.
+  Version 2.4 | Windows patch and IIS security audit, baseline 2026-12-16.
   No OS allowlist for inventory/WUA. Unknown CVE baselines remain REVIEW.
   Requires Windows PowerShell 5.1 or compatible Windows host.
   References: https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update
@@ -196,6 +196,7 @@ $worker = {
     }
     $r = [ordered]@{
         ComputerName=$env:COMPUTERNAME; ScanTimeUtc=[datetime]::UtcNow.ToString('o'); ScanTimeLocal=(Format-LocalEvidenceTime ([datetime]::Now)); TimeZone=[TimeZoneInfo]::Local.Id; TimeZoneOffset=[datetimeoffset]::Now.ToString('zzz'); BaselineDate='2026-12-16';
+        IPAddress=''; IPv6Address=''; IPInventoryStatus='NOT_CHECKED';
         OS=''; Edition=''; Build=''; RequiredBuild=''; IIS='UNKNOWN'; Framework='UNKNOWN'; Release=$null; DotNetVersion='';
         SystemWeb64=''; SystemWeb32=''; WindowsKB=''; WindowsKBEvidence=''; WindowsStatus='UNKNOWN';
         DotNetKB=''; DotNetKBEvidence=''; DotNetStatus='UNKNOWN'; LastBoot=''; LastBootUtc=''; PendingReboot=$null;
@@ -209,6 +210,28 @@ $worker = {
         MissingSoftware=$null; HiddenSecurity=$null; Overall='REVIEW'; Notes=''; MissingUpdates=@(); Files=@(); Apps=@(); Workers=@(); Findings=@()
     }
     try {
+        # Query the target itself, never infer its interfaces from controller DNS.
+        try {
+            $adapters=@(Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -ErrorAction Stop)
+            $v4=@(); $v6=@()
+            foreach ($adapter in $adapters) {
+                foreach ($address in @($adapter.IPAddress)) {
+                    $parsed=$null
+                    if (-not [Net.IPAddress]::TryParse([string]$address,[ref]$parsed)) {continue}
+                    if ([Net.IPAddress]::IsLoopback($parsed)) {continue}
+                    if ($parsed.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) {
+                        if ($parsed.Equals([Net.IPAddress]::Any)) {continue}
+                        $v4+=$parsed.ToString()
+                    } elseif ($parsed.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) {
+                        if ($parsed.Equals([Net.IPAddress]::IPv6Any)) {continue}
+                        $v6+=$parsed.ToString()
+                    }
+                }
+            }
+            $r.IPAddress=(@($v4 | Sort-Object -Unique) -join ', ')
+            $r.IPv6Address=(@($v6 | Sort-Object -Unique) -join ', ')
+            $r.IPInventoryStatus=if ($v4.Count -or $v6.Count) {'SUCCESS'} else {'NO_ADDRESSES'}
+        } catch {$r.IPInventoryStatus='UNAVAILABLE';$notes.Add("IP inventory: $($_.Exception.Message)")}
         $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
         $cim = Get-CimInstance Win32_OperatingSystem
         $r.OS = $cim.Caption; $r.Edition = $os.EditionID
@@ -671,7 +694,7 @@ function Add-Result($target,$data,$failure) {
     $details.Add([pscustomobject]@{Target=$target;Data=$data})
     foreach ($n in @('Files','Apps','Workers','Findings')) {foreach ($item in @($data.$n)) {if ($null -ne $item) {$extra[$n].Add(($item | Select-Object -Property (@(@{n='Target';e={$target}})+@($item.PSObject.Properties.Name | Where-Object {$_ -notin @('PSComputerName','RunspaceId','PSShowComputerName')}))))}}}
     foreach ($u in @($data.MissingUpdates)) { if ($null -ne $u) { $updates.Add(($u | Select-Object @{n='Target';e={$target}},ComputerName,KB,Title,Severity,SecurityOrCritical,Hidden,Categories,UpdateId)) } }
-    $fields = @('ComputerName','ScanTimeLocal','TimeZone','TimeZoneOffset','ScanTimeUtc','BaselineDate','OS','Edition','Build','RequiredBuild','IIS','Framework','Release','DotNetVersion','SystemWeb64','SystemWeb32','WindowsKB','WindowsKBEvidence','WindowsStatus','DotNetKB','DotNetKBEvidence','DotNetStatus','LastBoot','LastBootUtc','PendingReboot','RestartStatus','SecurityPatchRestartStatus','GeneralRebootStatus','WorkerRestartStatus','WuaRebootStatus','WuaRebootSource','WuaDirectStatus','WuaDirectError','LocalWuaCleanup','RebootEvidenceCoverage','CBSRebootPending','WindowsUpdateRebootRequired','PendingFileRenameOperations','CBSPackagesPending','WindowsPatchInstalledAt','DotNetPatchInstalledAt','WindowsPatchInstalledAtUtc','DotNetPatchInstalledAtUtc','DotNetParentKB','DotNetComponentKB','WindowsPatchTimePrecision','DotNetPatchTimePrecision','InstallEvidenceSource','WuaHistoryStatus','SystemEventStatus','OperationalEventStatus','CBSInventoryStatus','InstallEvidence','RebootEvidence','UpdateAssessment','CVE142748','CVE105519','CVE145705','Net35','Net35Status','FileStatus','WorkerStatus','ConfigStatus','HuntStatus','FindingsCount','HighFindingsCount','UpdateSource','WSUS','ScanStatus','MissingSecurity','MissingSoftware','HiddenSecurity','Overall','Notes')
+    $fields = @('ComputerName','IPAddress','IPv6Address','IPInventoryStatus','ScanTimeLocal','TimeZone','TimeZoneOffset','ScanTimeUtc','BaselineDate','OS','Edition','Build','RequiredBuild','IIS','Framework','Release','DotNetVersion','SystemWeb64','SystemWeb32','WindowsKB','WindowsKBEvidence','WindowsStatus','DotNetKB','DotNetKBEvidence','DotNetStatus','LastBoot','LastBootUtc','PendingReboot','RestartStatus','SecurityPatchRestartStatus','GeneralRebootStatus','WorkerRestartStatus','WuaRebootStatus','WuaRebootSource','WuaDirectStatus','WuaDirectError','LocalWuaCleanup','RebootEvidenceCoverage','CBSRebootPending','WindowsUpdateRebootRequired','PendingFileRenameOperations','CBSPackagesPending','WindowsPatchInstalledAt','DotNetPatchInstalledAt','WindowsPatchInstalledAtUtc','DotNetPatchInstalledAtUtc','DotNetParentKB','DotNetComponentKB','WindowsPatchTimePrecision','DotNetPatchTimePrecision','InstallEvidenceSource','WuaHistoryStatus','SystemEventStatus','OperationalEventStatus','CBSInventoryStatus','InstallEvidence','RebootEvidence','UpdateAssessment','CVE142748','CVE105519','CVE145705','Net35','Net35Status','FileStatus','WorkerStatus','ConfigStatus','HuntStatus','FindingsCount','HighFindingsCount','UpdateSource','WSUS','ScanStatus','MissingSecurity','MissingSoftware','HiddenSecurity','Overall','Notes')
     $rows.Add(($data | Select-Object -Property (@(@{n='Target';e={$target}}) + $fields)))
 }
 function Save-Reports {
@@ -747,7 +770,7 @@ details summary{cursor:pointer;font-weight:600;color:var(--accent)}.columnbox{ma
 tr:nth-child(even) td:not(:first-child){background:#f8fafc}tr:hover td{background:#eef4fc}td.long{white-space:normal;overflow-wrap:anywhere;min-width:200px;max-width:390px}td.long details{max-width:350px}td.long p{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}.headsort{border:0;background:transparent;padding:0 3px 0 0;font-weight:600;white-space:nowrap}.headsort:hover{background:transparent;text-decoration:underline}
 .help{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;margin-left:4px;width:19px;height:19px;border:1px solid #aebed0;border-radius:50%;background:white;color:#315b80;font-size:12px;font-weight:bold;padding:0}.help:hover{background:#dcecff}.state{display:inline-block;padding:3px 6px;border-radius:4px;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap}.good{color:#17643c;background:#e5f4e9}.bad{color:#a62325;background:#fce8e7}.warn{color:#805600;background:#fff0d3}.neutral{color:#53657a;background:#edf1f5}.empty{color:var(--muted);font-size:12px}
 .count{font-size:12px;color:var(--muted);margin:8px 0}.notice{font-size:12px;color:var(--muted);margin-top:16px}.notice p{max-width:1000px}
-dialog{max-width:min(580px,94vw);width:100%;padding:22px;border:1px solid var(--border);border-radius:10px;box-shadow:0 12px 60px #25354a35;color:var(--ink)}dialog::backdrop{background:#23324865}dialog h2{overflow-wrap:anywhere}dialog p{overflow-wrap:anywhere}dialog .close{float:right}dialog .label{font-weight:600;color:var(--muted);font-size:12px;margin:16px 0 4px}dialog .value{font-weight:600;overflow-wrap:anywhere}
+dialog{max-width:min(580px,94vw);width:100%;padding:22px;border:1px solid var(--border);border-radius:10px;box-shadow:0 12px 60px #25354a35;color:var(--ink)}dialog::backdrop{background:#23324865}dialog h2{overflow-wrap:anywhere}dialog p{overflow-wrap:anywhere}dialog .close{float:right}dialog .label{font-weight:600;color:var(--muted);font-size:12px;margin:16px 0 4px}dialog .value{font-weight:600;overflow-wrap:anywhere}dialog p[dir=rtl]{text-align:right;font-family:Tahoma,'Segoe UI',Arial,sans-serif;line-height:1.9}
 @media(max-width:700px){body{padding:12px}h1{font-size:21px}.panel{padding:9px}.metric{flex-basis:125px}}
 </style>
 '@
@@ -763,6 +786,9 @@ const fields={
 Target:["Server","Target name supplied to the audit.","Confirm it is an authorized and current computer object."],
 Overall:["Overall","Prioritized audit roll-up. Other columns and findings can still require attention.","Open the status help and investigate independent patch, restart, coverage and finding results."],
 ComputerName:["Computer name","Host-reported Windows computer name.","Compare to the target if DNS or identity is unexpected."],
+IPAddress:["IPv4 address","IPv4 addresses reported by IP-enabled target adapters, excluding loopback and unspecified addresses.","Verify the correct management/service interface; multiple addresses can be normal. Blank is not a DNS or connectivity verdict."],
+IPv6Address:["IPv6 address","IPv6 addresses reported by IP-enabled target adapters, including link-local addresses but excluding loopback and unspecified addresses.","Check the intended interface and scope if IPv6 is used; protect this inventory."],
+IPInventoryStatus:["IP inventory","Coverage of target-local network adapter address collection.","If unavailable, verify local CIM access. A remote-failed host has no verified address inventory."],
 ScanTimeLocal:["Scan time","Target-local time at collection, to the minute.","Check report freshness and target time zone."],
 TimeZone:["Time zone","Windows time-zone ID on the target; AD has no single time-zone setting.","Verify that domain servers use the expected local time zone."],
 TimeZoneOffset:["UTC offset at scan","Target offset at collection, not necessarily at historical installation time.","Use the raw UTC timestamps for cross-time-zone ordering."],
@@ -836,11 +862,12 @@ MissingSoftware:["Missing software","Count of offered software updates.","Review
 HiddenSecurity:["Hidden security","Count of offered security/critical updates marked hidden.","Review why each was hidden and whether it should be approved."],
 Notes:["Notes","Diagnostics and collection limitations.","Read for affected checks, then retry only those checks if needed."]
 };
-const defaults=["Target","Overall","Build","CVE142748","CVE105519","CVE145705","SecurityPatchRestartStatus","GeneralRebootStatus","RebootEvidenceCoverage","ScanStatus","MissingSecurity","HighFindingsCount"];
+const defaults=["Target","IPAddress","Overall","Build","CVE142748","CVE105519","CVE145705","SecurityPatchRestartStatus","GeneralRebootStatus","RebootEvidenceCoverage","ScanStatus","MissingSecurity","HighFindingsCount"];
 const keys=[...new Set(rows.flatMap(r=>Object.keys(r)))];
 const order=[...defaults.filter(k=>keys.includes(k)),...keys.filter(k=>!defaults.includes(k))];
 const visible=new Set(defaults.filter(k=>keys.includes(k)));
 const statusHelp={
+NO_ADDRESSES:["No non-loopback, non-unspecified IP addresses were returned by the adapter query.","Verify adapter configuration locally; do not infer connectivity from this alone.","warn"],
 PASS:["Baseline evidence meets the applicable embedded threshold.","Keep current, verify vendor applicability and review other findings.","good"],
 PASS_HOTPATCH:["Windows Hotpatch baseline evidence accepted.","Review Hotpatch-specific chronology and current servicing guidance.","good"],
 PASS_CUMULATIVE:["Applicable cumulative Windows baseline meets the threshold.","Check the servicing branch and other independent evidence.","good"],
@@ -909,9 +936,597 @@ BUILD:["Windows build met the baseline.","Confirm correct branch and supersedenc
 CBS_INSTALLED:["Installed CBS package identity matched the KB.","Verify package applicability and chronology.","neutral"],
 OLDER:["Runtime family is older than recognized supported families.","Check Microsoft lifecycle and plan approved upgrade.","warn"]
 };
-const statusFields=new Set(["Overall","IIS","WindowsStatus","DotNetStatus","PendingReboot","RestartStatus","SecurityPatchRestartStatus","GeneralRebootStatus","WorkerRestartStatus","WuaRebootStatus","WuaRebootSource","WuaDirectStatus","LocalWuaCleanup","RebootEvidenceCoverage","CBSRebootPending","WindowsUpdateRebootRequired","PendingFileRenameOperations","CBSPackagesPending","WindowsPatchTimePrecision","DotNetPatchTimePrecision","WuaHistoryStatus","SystemEventStatus","OperationalEventStatus","CBSInventoryStatus","UpdateAssessment","CVE142748","CVE105519","CVE145705","Net35","Net35Status","FileStatus","WorkerStatus","ConfigStatus","HuntStatus","ScanStatus","WindowsKBEvidence","DotNetKBEvidence","Framework"]);
+const fieldsFa={
+ "Target": [
+  "نام سروری که برای ممیزی مشخص شده است.",
+  "مطمئن شوید سرور در محدوده مجاز ممیزی و فهرست فعلی تجهیزات قرار دارد."
+ ],
+ "Overall": [
+  "جمع‌بندی اولویت‌بندی‌شده ممیزی است؛ سایر ستون‌ها و یافته‌ها نیز ممکن است نیازمند اقدام باشند.",
+  "راهنمای وضعیت را باز کنید و وصله‌ها، راه‌اندازی مجدد، پوشش بررسی و یافته‌ها را جداگانه بررسی کنید."
+ ],
+ "ComputerName": [
+  "نام واقعی رایانه که Windows مقصد گزارش کرده است.",
+  "در صورت اختلاف نام یا DNS، هویت سرور را با مقصد مقایسه کنید."
+ ],
+ "IPAddress": [
+  "آدرس‌های IPv4 کارت‌های شبکه دارای IP روی سرور مقصد، به‌جز آدرس‌های Loopback و نامشخص.",
+  "رابط مدیریتی یا سرویس موردنظر را بررسی کنید؛ داشتن چند IP طبیعی است. مقدار خالی نشانه قطعی اختلال شبکه نیست."
+ ],
+ "IPv6Address": [
+  "آدرس‌های IPv6 کارت‌های شبکه مقصد، از جمله Link-local و به‌جز Loopback و آدرس نامشخص.",
+  "در صورت استفاده از IPv6، رابط و محدوده آدرس را بررسی کنید. اطلاعات شبکه محرمانه است."
+ ],
+ "IPInventoryStatus": [
+  "وضعیت جمع‌آوری آدرس‌های کارت شبکه از خود سرور.",
+  "در صورت عدم دسترسی، CIM محلی را بررسی کنید. سروری که اسکن از راه دور آن ناموفق است، IP تأییدشده ندارد."
+ ],
+ "ScanTimeLocal": [
+  "زمان محلی جمع‌آوری اطلاعات روی سرور مقصد، تا دقیقه.",
+  "تازگی گزارش و منطقه زمانی سرور را بررسی کنید."
+ ],
+ "TimeZone": [
+  "شناسه منطقه زمانی Windows سرور مقصد؛ Active Directory منطقه زمانی ذاتی واحد ندارد.",
+  "مطمئن شوید سرورهای دامین از منطقه زمانی مورد انتظار استفاده می‌کنند."
+ ],
+ "TimeZoneOffset": [
+  "اختلاف زمان سرور با UTC هنگام اسکن؛ ممکن است با زمان رویدادهای قدیمی متفاوت باشد.",
+  "برای مقایسه دقیق زمان‌ها بین مناطق زمانی، از فیلدهای خام UTC استفاده کنید."
+ ],
+ "ScanTimeUtc": [
+  "زمان دقیق جمع‌آوری به UTC برای پردازش ماشینی.",
+  "برای یکپارچه‌سازی و مقایسه زمانی بین سرورها استفاده کنید."
+ ],
+ "BaselineDate": [
+  "تاریخ معیارهای CVE تعبیه‌شده در ابزار.",
+  "با انتشار وصله جدید، راهنمای سازنده و به‌روزرسانی معیارها را بررسی کنید."
+ ],
+ "OS": [
+  "نام محصول Windows گزارش‌شده توسط سیستم‌عامل.",
+  "چرخه پشتیبانی، ویرایش و شاخه به‌روزرسانی را بررسی کنید."
+ ],
+ "Edition": [
+  "شناسه ویرایش Windows.",
+  "تطابق معیار امنیتی با ویرایش و شاخه به‌روزرسانی را بررسی کنید."
+ ],
+ "Build": [
+  "شماره Build و شماره بازبینی Windows.",
+  "با RequiredBuild و شاخه رسمی قابل اعمال مقایسه کنید."
+ ],
+ "RequiredBuild": [
+  "حداقل Build مورد انتظار طبق معیار تعبیه‌شده.",
+  "اگر نسخه پایین‌تر است، قابلیت اعمال وصله را تأیید و به‌روزرسانی مجاز را نصب کنید."
+ ],
+ "IIS": [
+  "وضعیت شناسایی نصب IIS یا قابلیت مربوطه.",
+  "در وضعیت نامشخص، نقش IIS و دسترسی را بررسی کنید. در صورت عدم نصب، بررسی‌های اختصاصی IIS ممکن است موضوعیت نداشته باشند."
+ ],
+ "Framework": [
+  "خانواده نسخه واقعی .NET Framework نصب‌شده بر اساس Release.",
+  "پشتیبانی نسخه و شاخه به‌روزرسانی آن را بررسی کنید."
+ ],
+ "Release": [
+  "مقدار Release در رجیستری .NET Framework 4.x.",
+  "با مستندات رسمی مایکروسافت نسخه واقعی Runtime را شناسایی کنید."
+ ],
+ "DotNetVersion": [
+  "رشته نسخه ثبت‌شده در رجیستری Framework.",
+  "همراه با Release و شواهد فایل System.Web بررسی کنید."
+ ],
+ "SystemWeb64": [
+  "نسخه فایل System.Web.dll در Framework شصت‌وچهار بیتی.",
+  "با حداقل نسخه مربوط در Files.csv مقایسه کنید."
+ ],
+ "SystemWeb32": [
+  "نسخه فایل System.Web.dll در Framework سی‌ودو بیتی.",
+  "با حداقل نسخه مربوط در Files.csv مقایسه کنید و App Poolهای سی‌ودو بیتی را در نظر بگیرید."
+ ],
+ "WindowsKB": [
+  "شماره KB مورد انتظار برای معیار Windows.",
+  "وصله نصب‌شده یا جایگزین تجمعی آن را با مستندات سازنده تطبیق دهید."
+ ],
+ "WindowsKBEvidence": [
+  "شواهد QFE یا Build مربوط به KB ویندوز.",
+  "شاخه دقیق به‌روزرسانی و شواهد ناقص را بررسی کنید."
+ ],
+ "WindowsStatus": [
+  "نتیجه ارزیابی معیار وصله Windows.",
+  "شواهد وصله‌های ناقص یا تأییدنشده را بررسی کنید."
+ ],
+ "DotNetKB": [
+  "شماره بسته اختصاصی مورد انتظار برای Framework شناسایی‌شده.",
+  "نصب بسته و شاخه پشتیبانی‌شده آن را تأیید کنید."
+ ],
+ "DotNetKBEvidence": [
+  "شواهد بسته اختصاصی یا نسخه فایل.",
+  "QFE، CBS و نسخه فایل را با هم بررسی کنید؛ نسخه فایل به‌تنهایی هویت بسته را اثبات نمی‌کند."
+ ],
+ "DotNetStatus": [
+  "نتیجه ارزیابی معیار وصله .NET.",
+  "Files.csv را بررسی و در صورت پایین بودن نسخه، وصله مجاز و قابل اعمال را نصب کنید."
+ ],
+ "LastBoot": [
+  "زمان محلی آخرین راه‌اندازی سرور، تا دقیقه.",
+  "با زمان نصب وصله مقایسه کنید و در صورت نیاز با هماهنگی Restart انجام دهید."
+ ],
+ "LastBootUtc": [
+  "زمان دقیق آخرین راه‌اندازی به UTC.",
+  "برای مقایسه دقیق زمان‌ها بین مناطق زمانی استفاده کنید."
+ ],
+ "PendingReboot": [
+  "جمع‌بندی سازگار با نسخه‌های قبل؛ True یعنی شاخص مثبت یا نیازمند بررسی، False مستلزم تکمیل بررسی عمومی است و مقدار خالی یعنی نامشخص.",
+  "پیش از برنامه‌ریزی Restart، زمان نصب وصله، شاخص‌های عمومی و وضعیت Workerها را جداگانه بررسی کنید."
+ ],
+ "RestartStatus": [
+  "جمع‌بندی قدیمی ترتیب زمانی و نیاز به Restart.",
+  "علت را در ستون‌های مستقل Patch restart، General reboot و IIS worker restart بررسی کنید."
+ ],
+ "SecurityPatchRestartStatus": [
+  "ترتیب زمانی نصب وصله‌های امنیتی مبنا نسبت به آخرین راه‌اندازی سرور.",
+  "اگر Restart لازم است، اعتبار شواهد را بررسی و زمان توقف سرویس را هماهنگ کنید. وضعیت تأییدنشده به شواهد بیشتری نیاز دارد."
+ ],
+ "GeneralRebootStatus": [
+  "وجود شاخص مثبت نیاز عمومی به راه‌اندازی مجدد در رجیستری یا WUA.",
+  "RebootEvidence را بررسی کنید؛ نبود شاخص مثبت به معنی کامل بودن پوشش بررسی نیست."
+ ],
+ "WorkerRestartStatus": [
+  "بررسی اینکه آیا Worker مشاهده‌شده IIS پیش از زمان نصب وصله شروع به کار کرده است.",
+  "Worker قدیمی را بررسی و در صورت نیاز با هماهنگی Recycle یا Restart انجام دهید. نبود Worker قدیمی، سلامت حافظه را اثبات نمی‌کند."
+ ],
+ "WuaRebootStatus": [
+  "نتیجه نهایی بررسی نیاز به Restart از WUA مستقیم یا Task محلی اختیاری.",
+  "در صورت عدم دسترسی از راه دور، اجرای محلی یا LocalWuaCollector مجاز را استفاده کنید. تنظیمات DCOM و UAC را تضعیف نکنید."
+ ],
+ "WuaRebootSource": [
+  "روش جمع‌آوری نتیجه نهایی WUA Reboot Flag.",
+  "اگر Task محلی استفاده شده، LocalWuaCleanup را بررسی کنید."
+ ],
+ "WuaDirectStatus": [
+  "نتیجه تلاش اولیه COM که مستقل از نتیجه نهایی ثبت می‌شود.",
+  "اگر بررسی محلی موفق بوده، خطای دسترسی اولیه صرفاً اطلاعات تشخیصی است."
+ ],
+ "WuaDirectError": [
+  "جزئیات خطای تلاش مستقیم اولیه.",
+  "با WuaRebootStatus نهایی مقایسه کنید؛ محدودیت معمول WinRM مستلزم تغییر مجوزهای امنیتی نیست."
+ ],
+ "LocalWuaCleanup": [
+  "نتیجه حذف Task موقت اختیاری WUA.",
+  "در صورت خطا یا قطع اجرا، Task نام‌برده را روی مقصد بررسی و تنها پس از تأیید حذف کنید."
+ ],
+ "RebootEvidenceCoverage": [
+  "پوشش چهار شاخص رجیستری و نتیجه WUA برای نیاز عمومی به Restart.",
+  "پوشش ناقص یا ناموجود به شواهد تکمیلی نیاز دارد، نه Restart خودکار."
+ ],
+ "CBSRebootPending": [
+  "شاخص RebootPending در رجیستری CBS.",
+  "در صورت True، وضعیت سرویس‌دهی Windows را بررسی و Restart مجاز را برنامه‌ریزی کنید."
+ ],
+ "WindowsUpdateRebootRequired": [
+  "شاخص RebootRequired در رجیستری Windows Update.",
+  "در صورت True، آپدیت‌های معلق را بررسی و Restart را با هماهنگی انجام دهید."
+ ],
+ "PendingFileRenameOperations": [
+  "شاخص عملیات معلق تغییر نام فایل؛ ممکن است ارتباطی با وصله امنیتی نداشته باشد.",
+  "قبل از Restart، عملیات معلق و نرم‌افزار مسئول آن را بررسی کنید."
+ ],
+ "CBSPackagesPending": [
+  "شاخص PackagesPending در CBS.",
+  "بسته‌های در انتظار تکمیل و برنامه نگهداری را بررسی کنید."
+ ],
+ "WindowsPatchInstalledAt": [
+  "تاریخ و زمان محلی نصب وصله Windows؛ در نبود زمان دقیق فقط تاریخ نمایش داده می‌شود.",
+  "با LastBoot و WindowsPatchTimePrecision مقایسه کنید."
+ ],
+ "DotNetPatchInstalledAt": [
+  "تاریخ و زمان محلی نصب بسته .NET؛ در نبود زمان دقیق فقط تاریخ نمایش داده می‌شود.",
+  "با LastBoot و DotNetPatchTimePrecision مقایسه کنید."
+ ],
+ "WindowsPatchInstalledAtUtc": [
+  "زمان دقیق UTC نصب وصله Windows، فقط در صورت وجود شواهد دقیق.",
+  "برای پردازش ماشینی استفاده کنید؛ مقدار خالی به معنی نیمه‌شب نیست."
+ ],
+ "DotNetPatchInstalledAtUtc": [
+  "زمان دقیق UTC نصب وصله .NET، فقط در صورت وجود شواهد دقیق.",
+  "برای پردازش ماشینی استفاده کنید؛ مقدار خالی به معنی نیمه‌شب نیست."
+ ],
+ "DotNetParentKB": [
+  "شماره بسته مادر مرتبط با معیار بسته اختصاصی .NET.",
+  "ثبت رویداد بسته مادر به‌تنهایی نصب بسته اختصاصی را اثبات نمی‌کند."
+ ],
+ "DotNetComponentKB": [
+  "شماره بسته اختصاصی Framework در معیار امنیتی.",
+  "پیش از استفاده از زمان نصب بسته مادر، QFE یا بسته نصب‌شده CBS را تأیید کنید."
+ ],
+ "WindowsPatchTimePrecision": [
+  "دقت زمان نصب Windows: دقیق، فقط تاریخ یا نامشخص.",
+  "از تاریخ بدون ساعت، زمان دقیق استنباط نکنید."
+ ],
+ "DotNetPatchTimePrecision": [
+  "دقت زمان نصب .NET: دقیق، فقط تاریخ یا نامشخص.",
+  "از تاریخ بدون ساعت، زمان دقیق استنباط نکنید."
+ ],
+ "InstallEvidenceSource": [
+  "منابع شواهد تعیین ترتیب زمانی نصب Windows و .NET.",
+  "شماره KB تطبیق‌یافته، منبع و دقت را در InstallEvidence بررسی کنید."
+ ],
+ "WuaHistoryStatus": [
+  "پوشش پرس‌وجوی تاریخچه نصب WUA.",
+  "خطاها یا سقف تعداد رویدادها را بررسی کنید؛ Event Logها و CBS منابع مستقل هستند."
+ ],
+ "SystemEventStatus": [
+  "پوشش رویداد ۱۹ WindowsUpdateClient در System Log.",
+  "NO_EVENTS با خطای دسترسی متفاوت است؛ منابع دیگر را بررسی کنید."
+ ],
+ "OperationalEventStatus": [
+  "پوشش رویداد ۱۹ در WindowsUpdateClient/Operational.",
+  "حتی در Log فعال ممکن است رویداد مطابق وجود نداشته باشد."
+ ],
+ "CBSInventoryStatus": [
+  "وضعیت جمع‌آوری فهرست بسته‌های Windows.",
+  "در صورت عدم دسترسی، QFE و تاریخچه رویدادها را بررسی کنید؛ نبود اطلاعات قطعی نیست."
+ ],
+ "InstallEvidence": [
+  "شماره بسته مادر یا اختصاصی تطبیق‌یافته، منبع، زمان و دقت شواهد نصب.",
+  "با اطلاعات رسمی سازنده و شاخه به‌روزرسانی مقایسه کنید."
+ ],
+ "RebootEvidence": [
+  "شواهد مثبت یا نیازمند بررسی در جمع‌بندی Restart.",
+  "قبل از تصمیم برای Restart یا Recycle، علت هر مورد را بخوانید."
+ ],
+ "UpdateAssessment": [
+  "نتیجه بررسی آنلاین آپدیت از منبع تنظیم‌شده.",
+  "آپدیت‌های نصب‌نشده و پوشش محصولات و تأییدیه‌های WSUS را بررسی کنید."
+ ],
+ "CVE142748": [
+  "معیار تاریخ‌دار CVE-2026-142748 مربوط به .NET و ASP.NET.",
+  "شواهد نسخه فایل و بسته Framework را بررسی و وصله قابل اعمال را در صورت نیاز نصب کنید."
+ ],
+ "CVE105519": [
+  "معیار تاریخ‌دار Windows برای CVE-2026-105519 مربوط به IIS.",
+  "Build ویندوز و آپدیت تجمعی قابل اعمال را بررسی کنید."
+ ],
+ "CVE145705": [
+  "معیار تاریخ‌دار CVE-2026-145705 مربوط به HTTP.sys.",
+  "شاخه Windows و وصله تجمعی قابل اعمال را بررسی کنید."
+ ],
+ "Net35": [
+  "وضعیت نصب قابلیت .NET Framework 3.5.",
+  "در صورت نصب، معیار نسخه فایل و بسته اختصاصی آن را بررسی کنید."
+ ],
+ "Net35Status": [
+  "ارزیابی فایل‌های قابل اعمال .NET 2.0/3.5.",
+  "در صورت نامشخص بودن یا کمبود وصله، قابلیت و شواهد بسته را تأیید کنید."
+ ],
+ "FileStatus": [
+  "ارزیابی نسخه فایل‌های System.Web مشاهده‌شده.",
+  "Files.csv را بررسی کنید و فقط به یک معماری اکتفا نکنید."
+ ],
+ "WorkerStatus": [
+  "پوشش مشاهده پردازش‌ها و ماژول‌های IIS.",
+  "Workers.csv را بررسی کنید؛ نبود Worker فعال نسخه بارگذاری‌شده را اثبات نمی‌کند."
+ ],
+ "ConfigStatus": [
+  "پوشش خواندن تنظیمات IIS، نه اثبات امن بودن تنظیمات.",
+  "حتی در وضعیت SUCCESS، Apps.csv و Findings.csv را مرور کنید."
+ ],
+ "HuntStatus": [
+  "پوشش بررسی محدود و اختیاری شواهد رخداد امنیتی.",
+  "Findings.csv را بررسی و در صورت مشاهده موارد مشکوک از EDR و فرایند پاسخ به رخداد استفاده کنید."
+ ],
+ "FindingsCount": [
+  "تعداد همه یافته‌های اطلاعاتی، نیازمند بررسی و با اهمیت بالا.",
+  "Findings.csv را بررسی کنید؛ این عدد تعداد آسیب‌پذیری‌ها نیست."
+ ],
+ "HighFindingsCount": [
+  "تعداد یافته‌های با شدت High، مستقل از وضعیت کلی.",
+  "این یافته‌ها را در اولویت قرار دهید و پیش از اقدام شواهد واقعی را بررسی کنید."
+ ],
+ "UpdateSource": [
+  "منبع تنظیم‌شده برای انتخاب آپدیت توسط WUA.",
+  "محدوده محصولات و تأییدیه‌های WSUS یا Microsoft Update را بررسی کنید."
+ ],
+ "WSUS": [
+  "آدرس سرویس WSUS تنظیم‌شده، در صورت وجود.",
+  "تنظیمات سرور و محصولات مجاز را بررسی کنید؛ آدرس را محرمانه نگه دارید."
+ ],
+ "ScanStatus": [
+  "پوشش و نتیجه جست‌وجوی آنلاین WUA.",
+  "اگر اجرا نشده FastOnly را حذف کنید؛ در صورت شکست WUA محلی و منبع آپدیت را بررسی کنید."
+ ],
+ "MissingSecurity": [
+  "تعداد آپدیت‌های امنیتی یا بحرانی ارائه‌شده؛ مقدار خالی یعنی جست‌وجوی موفق انجام نشده است.",
+  "MissingUpdates.csv و برنامه مجاز نصب را بررسی کنید؛ صفر محدود به منبع فعلی است."
+ ],
+ "MissingSoftware": [
+  "تعداد آپدیت‌های نرم‌افزاری ارائه‌شده.",
+  "قابلیت اعمال و برنامه مجاز نصب را بررسی کنید."
+ ],
+ "HiddenSecurity": [
+  "تعداد آپدیت‌های امنیتی یا بحرانی ارائه‌شده که مخفی شده‌اند.",
+  "علت مخفی بودن هر وصله و ضرورت تأیید آن را بررسی کنید."
+ ],
+ "Notes": [
+  "پیام‌های تشخیصی و محدودیت‌های جمع‌آوری.",
+  "بررسی‌های تحت تأثیر را مشخص و در صورت نیاز فقط همان‌ها را تکرار کنید."
+ ]
+};
+const statusHelpFa={
+ "NO_ADDRESSES": [
+  "پرس‌وجوی کارت شبکه هیچ آدرس غیر Loopback و غیر نامشخصی برنگرداند.",
+  "تنظیمات کارت‌های شبکه را محلی بررسی کنید؛ از این نتیجه به‌تنهایی درباره ارتباط شبکه قضاوت نکنید."
+ ],
+ "PASS": [
+  "شواهد با معیار تعبیه‌شده و قابل اعمال مطابقت دارند.",
+  "وصله‌ها را به‌روز نگه دارید و قابلیت اعمال معیار و سایر یافته‌ها را بررسی کنید."
+ ],
+ "PASS_HOTPATCH": [
+  "شواهد معیار Windows Hotpatch پذیرفته شده‌اند.",
+  "ترتیب زمانی اختصاصی Hotpatch و راهنمای فعلی سرویس‌دهی را بررسی کنید."
+ ],
+ "PASS_CUMULATIVE": [
+  "معیار آپدیت تجمعی قابل اعمال Windows تأمین شده است.",
+  "شاخه سرویس‌دهی و سایر شواهد مستقل را بررسی کنید."
+ ],
+ "BASELINE_PASS_ONLY": [
+  "بررسی معیارها موفق بوده؛ جست‌وجوی آنلاین آپدیت اجرا نشده است.",
+  "برای بررسی منبع آپدیت، FastOnly را حذف کنید و پوشش Restart را نیز مرور کنید."
+ ],
+ "PASS_CONFIGURED_SOURCE": [
+  "معیارها تأمین شده‌اند و منبع تنظیم‌شده آپدیت امنیتی باقی‌مانده گزارش نکرده است.",
+  "محدوده WSUS، تأییدیه‌ها، سایر یافته‌ها و شواهد رخداد را بررسی کنید."
+ ],
+ "UPDATE_REQUIRED": [
+  "کمبود وصله معیار یا آپدیت امنیتی ارائه‌شده شناسایی شده است.",
+  "شواهد CVE و MissingUpdates را بررسی، وصله مجاز و قابل اعمال را نصب و دوباره اسکن کنید."
+ ],
+ "REBOOT_REVIEW": [
+  "یک یا چند شاخص Restart، ترتیب زمانی نامشخص در یک روز یا Worker قدیمی وجود دارد.",
+  "RebootEvidence را بخوانید و فقط در صورت ضرورت، Restart یا Recycle مجاز برنامه‌ریزی کنید."
+ ],
+ "INVESTIGATE": [
+  "شواهد با اهمیت بالا در بررسی اولیه رخداد شناسایی شده است.",
+  "به تیم پاسخ به رخداد ارجاع دهید و شواهد را حفظ کنید؛ نفوذ هنوز قطعی نیست."
+ ],
+ "REVIEW": [
+  "یک یا چند بررسی نیاز به شفاف‌سازی دارد یا شواهد ناقص است.",
+  "یافته‌ها، وضعیت منابع و راهنمای سازنده را بررسی کنید."
+ ],
+ "REMOTE_FAILED": [
+  "نتیجه قابل استفاده‌ای از مقصد از راه دور دریافت نشد.",
+  "DNS، WinRM، Firewall و مجوزها را بدون تضعیف امنیت بررسی کنید؛ دوباره یا محلی اجرا کنید."
+ ],
+ "AUDIT_ERROR": [
+  "جمع‌آورنده با خطا مواجه شد.",
+  "Notes را بررسی و ممیزی مقصد را تکرار کنید؛ نتیجه را موفق فرض نکنید."
+ ],
+ "SCAN_INCOMPLETE": [
+  "جست‌وجوی آنلاین آپدیت با موفقیت کامل نشد.",
+  "WUA و WSUS را بررسی و در صورت نیاز محلی اجرا کنید."
+ ],
+ "MISSING": [
+  "شواهد زیر حد معیار است یا آپدیت مورد انتظار ارائه شده است.",
+  "قابلیت اعمال را تأیید، وصله مجاز را نصب و دوباره اسکن کنید."
+ ],
+ "BELOW_BASELINE": [
+  "نسخه فایل مشاهده‌شده از حداقل معیار پایین‌تر است.",
+  "شاخه فایل را تأیید و وصله مجاز سرویس‌دهی را نصب کنید."
+ ],
+ "NOT_VERIFIED": [
+  "شواهد موجود برای تأیید معیار مورد انتظار کافی نیست.",
+  "شاخه دقیق Windows و Framework و شواهد بسته و فایل را بررسی کنید."
+ ],
+ "UNKNOWN": [
+  "نتیجه قابل اتکایی برای این فیلد موجود نیست.",
+  "پوشش منابع یا معیارها را بررسی کنید؛ سلامت را فرض نکنید."
+ ],
+ "NOT_LISTED_REVIEW": [
+  "این محصول در جدول قابلیت اعمال تعبیه‌شده درج نشده است.",
+  "قابلیت اعمال را از مستندات رسمی بررسی کنید؛ PASS فرض نکنید."
+ ],
+ "REVIEW_HOTPATCH": [
+  "شاخه Hotpatch به تأیید مستقل نیاز دارد.",
+  "بسته‌های Hotpatch قابل اعمال و تاریخچه سرویس‌دهی را بررسی کنید."
+ ],
+ "HOTPATCH_REVIEW": [
+  "ترتیب زمانی معمول Restart برای Hotpatch کافی نیست.",
+  "راهنمای اختصاصی Hotpatch و تاریخچه نگهداری را بررسی کنید."
+ ],
+ "VERIFIED": [
+  "شواهد دقیق نصب وصله معیار پیش از آخرین Boot قرار دارد.",
+  "وضعیت عمومی Restart و Workerها را جداگانه مرور کنید."
+ ],
+ "DATE_ONLY_BEFORE_BOOT": [
+  "تاریخ نصب وصله پیش از تاریخ Boot است؛ ساعت دقیق در دسترس نیست.",
+  "در صورت نیاز شواهد زمانی دقیق‌تر را جمع‌آوری و سایر شاخص‌های Restart را مرور کنید."
+ ],
+ "SAME_DAY_UNVERIFIED": [
+  "نصب و Boot در یک روز بوده‌اند و ترتیب زمانی قابل تأیید نیست.",
+  "پیش از تصمیم درباره Restart، زمان دقیق رویداد، CBS یا تاریخچه را بررسی کنید."
+ ],
+ "RESTART_REQUIRED": [
+  "زمان نصب مشاهده‌شده وصله معیار بعد از آخرین Boot است.",
+  "الزامات سرویس‌دهی را تأیید و Restart مجاز را برنامه‌ریزی کنید."
+ ],
+ "BASELINE_KB_CHRONOLOGY_OK": [
+  "ترتیب زمانی نصب وصله معیار با شواهد موجود قابل قبول است.",
+  "پوشش مستقل Restart و وضعیت Workerها را بررسی کنید."
+ ],
+ "PENDING_OR_REVIEW": [
+  "شاخص مثبت یا نیازمند بررسی برای Restart وجود دارد.",
+  "RebootEvidence را بخوانید؛ همه شاخص‌ها الزاماً نیاز به Restart ندارند."
+ ],
+ "INDICATORS_FOUND": [
+  "حداقل یک شاخص عمومی Restart مثبت است.",
+  "شواهد را بررسی و در صورت نیاز نگهداری را برنامه‌ریزی کنید."
+ ],
+ "NO_INDICATORS_FOUND": [
+  "در بررسی‌های در دسترس هیچ شاخص مثبتی مشاهده نشد.",
+  "قبل از نتیجه‌گیری درباره عدم نیاز به Restart، RebootEvidenceCoverage را بررسی کنید."
+ ],
+ "NO_OLDER_WORKER_OBSERVED": [
+  "هیچ Worker مشاهده‌شده‌ای قبل از شواهد زمانی نصب وصله آغاز نشده است.",
+  "پوشش ماژول و Worker را بررسی کنید؛ این نتیجه سلامت حافظه را اثبات نمی‌کند."
+ ],
+ "NO_ACTIVE_WORKERS": [
+  "هنگام جمع‌آوری هیچ Worker فعال IIS وجود نداشت.",
+  "در شرایط عادی فعالیت برنامه‌ها دوباره بررسی کنید."
+ ],
+ "REQUIRED": [
+  "WUA مستقیماً نیاز به راه‌اندازی مجدد را گزارش کرده است.",
+  "پس از تأیید شرایط نگهداری، Restart مجاز را برنامه‌ریزی کنید."
+ ],
+ "NOT_REQUIRED": [
+  "WUA مستقیماً عدم نیاز به Restart را گزارش کرده است.",
+  "رجیستری، ترتیب زمانی نصب و Workerها را جداگانه بررسی کنید."
+ ],
+ "UNAVAILABLE_REMOTE": [
+  "رابط مستقیم WUA Reboot Flag درخواست WinRM را نپذیرفته است؛ معمولاً خطای 0x80070005.",
+  "از LocalWuaCollector مجاز یا PowerShell محلی با دسترسی Administrator استفاده کنید. صرفاً برای رفع این خطا DCOM، UAC یا Firewall را تغییر ندهید."
+ ],
+ "ACCESS_DENIED": [
+  "منبع جمع‌آوری اجازه دسترسی نداده است.",
+  "دسترسی مجاز را بررسی کنید و در صورت محدودیت API از اجرای محلی استفاده کنید."
+ ],
+ "ERROR": [
+  "بررسی درخواست‌شده با خطا مواجه شده است.",
+  "Notes و جزئیات روش جمع‌آوری را بررسی و روی مقصد مجاز دوباره اجرا کنید."
+ ],
+ "TIMEOUT": [
+  "بررسی در زمان تعیین‌شده کامل نشده است.",
+  "وضعیت مقصد، Task و حذف آن را بررسی و با تنظیمات مجاز دوباره اجرا کنید."
+ ],
+ "COMPLETE": [
+  "تمام بررسی‌های تعریف‌شده نیاز عمومی به Restart نتیجه مشخص دارند.",
+  "مقادیر را بررسی کنید؛ کامل بودن پوشش به معنی امنیت کامل سرور نیست."
+ ],
+ "PARTIAL": [
+  "بخشی از شواهد در دسترس نیست یا ناقص است.",
+  "وضعیت منابع، Notes و یافته‌ها را بررسی و شواهد مورد نیاز را تکمیل کنید."
+ ],
+ "UNAVAILABLE": [
+  "اطلاعات این منبع قابل جمع‌آوری نبود.",
+  "دسترسی منبع را بررسی و از شواهد مستقل دیگر استفاده کنید."
+ ],
+ "UNVERIFIED": [
+  "شواهد برای تأیید این وضعیت کافی نیست.",
+  "زمان‌ها، تنظیمات یا شواهد Runtime ناقص را جمع‌آوری کنید."
+ ],
+ "SUCCESS": [
+  "عملیات جمع‌آوری موفق بوده است.",
+  "مقادیر و یافته‌ها را بررسی کنید؛ موفقیت جمع‌آوری به معنی تنظیمات امن نیست."
+ ],
+ "FAILED": [
+  "جمع‌آوری یا حذف Task ناموفق بوده است.",
+  "Notes را بررسی و عملیات یا منبع مربوط را با هماهنگی بازبینی کنید."
+ ],
+ "CAPPED": [
+  "جمع‌آوری به سقف تعداد رویداد یا تاریخچه رسیده است.",
+  "اگر شواهد کافی نیست، رویدادهای قدیمی‌تر یا هدفمند را بررسی کنید."
+ ],
+ "NO_EVENTS": [
+  "هیچ رویداد منطبق برگردانده نشد.",
+  "این وضعیت اثبات کمبود وصله نیست؛ منابع دیگر را بررسی کنید."
+ ],
+ "DISABLED": [
+  "کانال رویداد غیرفعال است.",
+  "از منابع موجود استفاده و در صورت ضرورت، ثبت رویداد را با سیاست مجاز فعال کنید."
+ ],
+ "NOT_RUN": [
+  "بررسی اختیاری یا آنلاین اجرا نشده است.",
+  "در صورت نیاز به پوشش، بررسی را صراحتاً اجرا کنید."
+ ],
+ "NOT_CHECKED": [
+  "بررسی اجرا نشده یا در این اجرا لازم نبوده است.",
+  "قابلیت اعمال را بررسی و در صورت نیاز جمع‌آوری مرتبط را درخواست کنید."
+ ],
+ "NOT_APPLICABLE": [
+  "این بررسی اختصاصی برای وضعیت مشاهده‌شده موضوعیت ندارد.",
+  "اگر فهرست تجهیزات غیرمنتظره است، قابلیت اعمال را بررسی کنید."
+ ],
+ "NOT_INSTALLED": [
+  "نصب قابلیت یا نقش مربوط شناسایی نشده است.",
+  "اگر انتظار دارید سرویس نصب باشد، فهرست قابلیت‌ها را بررسی کنید."
+ ],
+ "INSTALLED": [
+  "قابلیت یا نقش مربوط نصب‌شده شناسایی شده است.",
+  "معیار وصله و تنظیمات قابل اعمال را بررسی کنید."
+ ],
+ "NOT_OBSERVED": [
+  "شواهد Runtime مورد انتظار مشاهده نشد.",
+  "با Worker مرتبط دوباره بررسی کنید یا محلی بررسی انجام دهید."
+ ],
+ "NOT_REQUESTED": [
+  "Task اختیاری درخواست نشده است.",
+  "اقدامی برای حذف Task لازم نیست."
+ ],
+ "NOT_NEEDED": [
+  "Task اختیاری درخواست شده، اما بررسی مستقیم کافی بوده یا اجرا محلی بوده است.",
+  "اقدامی برای حذف Task لازم نیست."
+ ],
+ "NOT_CREATED": [
+  "Task با موفقیت ثبت نشده است.",
+  "خطای Task و مجوزها را بررسی کنید؛ سیاست امنیتی را تضعیف نکنید."
+ ],
+ "REMOVED": [
+  "Task موقت WUA با موفقیت حذف شده است.",
+  "اقدام دیگری برای پاک‌سازی لازم نیست."
+ ],
+ "PENDING": [
+  "حذف Task موقت تأیید نشده است.",
+  "پیش از حذف دستی، مقصد را برای Task باقی‌مانده بررسی کنید."
+ ],
+ "EXACT": [
+  "زمان دقیق موجود است؛ نمایش به دقیقه محدود شده است.",
+  "برای مقایسه دقیق از ستون خام UTC استفاده کنید."
+ ],
+ "DATE_ONLY": [
+  "فقط تاریخ تقویمی موجود است.",
+  "ساعت فرض نکنید و ترتیب رویدادهای یک روز را بدون شواهد دقیق تعیین نکنید."
+ ],
+ "SECURITY_UPDATES_OFFERED": [
+  "منبع تنظیم‌شده آپدیت امنیتی یا بحرانی ارائه کرده است.",
+  "آپدیت قابل اعمال و مجاز را بررسی و نصب کنید."
+ ],
+ "OTHER_UPDATES_OFFERED": [
+  "منبع تنظیم‌شده سایر آپدیت‌های نرم‌افزاری را ارائه کرده است.",
+  "قابلیت اعمال و الزامات تغییر را بررسی کنید."
+ ],
+ "NO_UPDATES_OFFERED_BY_CONFIGURED_SOURCE": [
+  "منبع تنظیم‌شده هیچ آپدیت نرم‌افزاری ارائه نکرده است.",
+  "منبع آپدیت، محدوده محصولات، تأییدیه و همگام‌سازی را بررسی کنید."
+ ],
+ "WINRM_COM": [
+  "COM مستقیم در نشست از راه دور.",
+  "محدودیت‌های متداول نشست Remote بدون تضعیف امنیت قابل مدیریت‌اند."
+ ],
+ "LOCAL_COM": [
+  "COM مستقیم روی سرور مقصد.",
+  "در صورت خطای دسترسی، WUA محلی را بررسی کنید."
+ ],
+ "LOCAL_SYSTEM_TASK": [
+  "Task اختیاری SYSTEM نتیجه Reboot Flag را جمع‌آوری کرده است.",
+  "نتیجه نهایی و حذف Task را تأیید کنید؛ این روش جست‌وجوی کامل WUA نیست."
+ ],
+ "QFE": [
+  "شماره KB با فهرست وصله‌های نصب‌شده مطابقت دارد.",
+  "در صورت نیاز شاخه و زمان دقیق نصب را تأیید کنید."
+ ],
+ "BUILD": [
+  "Build ویندوز معیار را تأمین کرده است.",
+  "شاخه صحیح و جایگزینی وصله‌ها را تأیید کنید."
+ ],
+ "CBS_INSTALLED": [
+  "شماره KB با هویت بسته نصب‌شده CBS مطابقت دارد.",
+  "قابلیت اعمال بسته و ترتیب زمانی نصب را بررسی کنید."
+ ],
+ "OLDER": [
+  "خانواده Runtime قدیمی‌تر از خانواده‌های شناسایی‌شده است.",
+  "چرخه پشتیبانی مایکروسافت را بررسی و ارتقای مجاز را برنامه‌ریزی کنید."
+ ]
+};
+const statusFields=new Set(["IPInventoryStatus","Overall","IIS","WindowsStatus","DotNetStatus","PendingReboot","RestartStatus","SecurityPatchRestartStatus","GeneralRebootStatus","WorkerRestartStatus","WuaRebootStatus","WuaRebootSource","WuaDirectStatus","LocalWuaCleanup","RebootEvidenceCoverage","CBSRebootPending","WindowsUpdateRebootRequired","PendingFileRenameOperations","CBSPackagesPending","WindowsPatchTimePrecision","DotNetPatchTimePrecision","WuaHistoryStatus","SystemEventStatus","OperationalEventStatus","CBSInventoryStatus","UpdateAssessment","CVE142748","CVE105519","CVE145705","Net35","Net35Status","FileStatus","WorkerStatus","ConfigStatus","HuntStatus","ScanStatus","WindowsKBEvidence","DotNetKBEvidence","Framework"]);
 const booleanFields=new Set(["PendingReboot","CBSRebootPending","WindowsUpdateRebootRequired","PendingFileRenameOperations","CBSPackagesPending"]);
-const longFields=new Set(["OS","Notes","RebootEvidence","InstallEvidence","InstallEvidenceSource","WuaDirectError","WSUS"]);
+const longFields=new Set(["IPv6Address","OS","Notes","RebootEvidence","InstallEvidence","InstallEvidenceSource","WuaDirectError","WSUS"]);
 const info=k=>fields[k]||[k,"Additional audit evidence.","Review the corresponding evidence and documentation."];
 function stateInfo(k,v){
  if(v===null||v===undefined||v==="")return ["No value was collected or this field is not applicable.","Check the associated status and Notes. Blank never means False or zero.","neutral"];
@@ -922,12 +1537,30 @@ function stateInfo(k,v){
  if(String(v).startsWith("FILE_BASELINE"))return ["File baseline evidence exists, but package identity requires verification.","Check the applicable servicing branch and component package.","warn"];
  return statusHelp[String(v)]||["Observed value: "+String(v),info(k)[2],"neutral"];
 }
-let sortKey="Target",ascending=true,selectedRows=[];
+let sortKey="Target",ascending=true,selectedRows=[],helpLanguage="en",activeHelp=null;
+function stateInfoFa(k,v){
+ if(v===null||v===undefined||v==="")return ["مقداری جمع‌آوری نشده یا این فیلد موضوعیت ندارد.","وضعیت مرتبط و Notes را بررسی کنید؛ مقدار خالی هرگز معادل False یا صفر نیست."];
+ if(booleanFields.has(k))return String(v).toLowerCase()==="true"?["شاخص مثبت است یا نیاز به بررسی دارد.","شواهد مستقل Restart را بخوانید و در صورت نیاز زمان نگهداری را هماهنگ کنید."]:["این شاخص مشخص منفی است.","پیش از نتیجه‌گیری سایر شاخص‌ها و پوشش بررسی را مرور کنید."];
+ if(["MissingSecurity","HiddenSecurity","HighFindingsCount"].includes(k))return Number(v)>0?["یک یا چند مورد نیازمند توجه است.","شواهد تفصیلی را بررسی و یافته‌های تأییدشده یا وصله‌های قابل اعمال را اولویت‌بندی کنید."]:["در این جمع‌آوری موردی شمارش نشده است.","پیش از اتکا به عدد صفر، پوشش بررسی را تأیید کنید."];
+ if(["FindingsCount","MissingSoftware"].includes(k))return ["تعداد موارد گزارش‌شده توسط جمع‌آوری مرتبط.","رکوردهای تفصیلی و پوشش جمع‌آوری را بررسی کنید."];
+ if(String(v).startsWith("PARTIAL_OR_FAILED_"))return ["WUA کد نتیجه ناقص یا ناموفق برگردانده است.","Notes را بررسی و با منبع آپدیت مجاز دوباره اجرا کنید."];
+ if(String(v).startsWith("FILE_BASELINE"))return ["شواهد نسخه فایل موجود است، اما هویت بسته نیاز به تأیید دارد.","شاخه سرویس‌دهی و بسته اختصاصی را بررسی کنید."];
+ return statusHelpFa[String(v)]||["مقدار مشاهده‌شده: "+String(v),(fieldsFa[k]||["","شواهد مرتبط را بررسی کنید."])[1]];
+}
+function paintHelp(){
+ if(!activeHelp)return;
+ const {k,v,hasValue}=activeHelp,m=info(k),fa=helpLanguage==="fa",translated=fieldsFa[k]||["شواهد تکمیلی ممیزی.","شواهد مرتبط را بررسی کنید."];
+ byId("helpTitle").textContent=m[0]+" ("+k+")";
+ byId("helpDescription").textContent=fa?translated[0]:m[1];byId("helpAction").textContent=fa?translated[1]:m[2];
+ byId("helpStateBlock").hidden=!hasValue;
+ if(hasValue){const h=fa?stateInfoFa(k,v):stateInfo(k,v);byId("helpValue").textContent=v===null||v===undefined||v===""?"Not available":String(v);byId("helpMeaning").textContent=h[0];byId("helpNext").textContent=h[1]}
+ for(const id of ["helpDescription","helpAction","helpMeaning","helpNext"]){byId(id).dir=fa?"rtl":"ltr";byId(id).lang=fa?"fa":"en"}
+ for(const id of ["helpLang","helpLangTop"]){const b=byId(id);b.textContent=fa?"Help: English":"Help: فارسی";b.setAttribute("aria-pressed",String(fa))}
+}
+function toggleHelpLanguage(){helpLanguage=helpLanguage==="en"?"fa":"en";paintHelp();for(const id of ["helpLang","helpLangTop"]){byId(id).textContent=helpLanguage==="fa"?"Help: English":"Help: فارسی";byId(id).setAttribute("aria-pressed",String(helpLanguage==="fa"))}}
 function el(tag,txt,cls){const n=document.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n}
 function showHelp(k,v,hasValue){
- const m=info(k);byId("helpTitle").textContent=m[0]+" ("+k+")";byId("helpDescription").textContent=m[1];byId("helpAction").textContent=m[2];
- byId("helpStateBlock").hidden=!hasValue;
- if(hasValue){const h=stateInfo(k,v);byId("helpValue").textContent=v===null||v===undefined||v===""?"Not available":String(v);byId("helpMeaning").textContent=h[0];byId("helpNext").textContent=h[1]}
+ activeHelp={k,v,hasValue};paintHelp();
  const d=byId("helpDialog");if(typeof d.showModal==="function"){if(!d.open)d.showModal()}else{d.setAttribute("open","")}
 }
 function helpButton(k,v,hasValue){const b=el("button","?","help");b.type="button";b.title="Explain "+info(k)[0]+(hasValue?" value":"");b.setAttribute("aria-label",b.title);b.addEventListener("click",e=>{e.stopPropagation();showHelp(k,v,hasValue)});return b}
@@ -954,13 +1587,14 @@ function init(){
  const total=el("button",undefined,"metric");total.dataset.filter="";total.append(el("strong",String(rows.length)),el("span","All targets"));total.onclick=()=>{status.value="";render()};metrics.append(total);
  for(const [key,n] of [...counts].sort((a,b)=>a[0].localeCompare(b[0]))){const option=el("option",key);option.value=key;status.append(option);const b=el("button",undefined,"metric");b.dataset.filter=key;b.append(el("strong",String(n)),el("span",key));b.title=stateInfo("Overall",key)[0];b.onclick=()=>{status.value=key;render()};metrics.append(b)}
  byId("query").addEventListener("input",render);status.addEventListener("change",render);byId("resetCols").onclick=()=>setVisible(defaults);byId("allCols").onclick=()=>setVisible(order);byId("downloadFull").onclick=()=>download("Details.json",bytesFromBase64("full-data"));byId("downloadFiltered").onclick=()=>download("Servers-filtered.json",JSON.stringify(selectedRows,null,2));byId("closeHelp").onclick=()=>{const d=byId("helpDialog");if(typeof d.close==="function")d.close();else d.removeAttribute("open")};
+ byId("helpLang").onclick=toggleHelpLanguage;byId("helpLangTop").onclick=toggleHelpLanguage;
  renderColumns();render();
 }
 init();
 </script>
 '@
 $body=@"
-<div class="top"><div><h1>IIS Security Auditor v2.3</h1><p class="meta">Baseline: 2026-12-16 &nbsp; | &nbsp; Report: $runTime &nbsp; | &nbsp; Controller time zone: $controllerZone</p><p class="meta">Displayed target timestamps use each server's local Windows time (YYYY-MM-DD HH:mm).</p></div><div class="toolbar"><button id="downloadFull" class="primary" type="button">Download full JSON</button><button id="downloadFiltered" type="button">Download filtered JSON</button></div></div>
+<div class="top"><div><h1>IIS Security Auditor v2.4</h1><p class="meta">Baseline: 2026-12-16 &nbsp; | &nbsp; Report: $runTime &nbsp; | &nbsp; Controller time zone: $controllerZone</p><p class="meta">Displayed target timestamps use each server's local Windows time (YYYY-MM-DD HH:mm).</p></div><div class="toolbar"><button id="helpLangTop" type="button" aria-pressed="false">Help: فارسی</button><button id="downloadFull" class="primary" type="button">Download full JSON</button><button id="downloadFiltered" type="button">Download filtered JSON</button></div></div>
 <div class="cards" id="metrics"></div>
 <section class="panel"><h2>Server audit results</h2>
 <div class="toolbar"><input id="query" class="search" aria-label="Search all fields" placeholder="Search all fields, servers, CVEs, notes"><select id="status" aria-label="Filter by overall status"><option value="">All statuses</option></select></div>
@@ -973,10 +1607,10 @@ $body=@"
 <p>Patch evidence is not proof of no compromise: verify incident evidence separately. Unknown CVE baselines remain REVIEW; verify OS applicability against official guidance. WUA reflects the configured update source (including WSUS approvals). Blank PendingReboot means incomplete evidence, not False. Target times are displayed in local Windows time to the minute; exact UTC values remain available in optional columns and JSON. Date-only QFE evidence has no inferred time. Worker versions describe backing files, not memory integrity.</p>
 <p>The full JSON includes all targets and detailed findings, files, apps, workers and missing updates. Filtered JSON includes complete summary records for the currently matching targets, irrespective of visible columns. Protect reports as confidential infrastructure data.</p>
 <p>Use the ? button beside a column or status to see its meaning and recommended action. See Findings.csv, Files.csv, Apps.csv, Workers.csv, MissingUpdates.csv and Details.json for detailed evidence.</p></details>
-<dialog id="helpDialog" aria-labelledby="helpTitle"><button id="closeHelp" class="close" type="button">Close</button><h2 id="helpTitle"></h2><p id="helpDescription"></p><p class="label">Recommended action</p><p id="helpAction"></p><div id="helpStateBlock" hidden><hr><p class="label">Observed status / value</p><p class="value" id="helpValue"></p><p id="helpMeaning"></p><p class="label">What to do</p><p id="helpNext"></p></div></dialog>
+<dialog id="helpDialog" aria-labelledby="helpTitle"><div class="toolbar" style="justify-content:flex-end"><button id="helpLang" type="button" aria-pressed="false">Help: فارسی</button><button id="closeHelp" type="button">Close</button></div><h2 id="helpTitle"></h2><p id="helpDescription"></p><p class="label">Recommended action</p><p id="helpAction"></p><div id="helpStateBlock" hidden><hr><p class="label">Observed status / value</p><p class="value" id="helpValue"></p><p id="helpMeaning"></p><p class="label">What to do</p><p id="helpNext"></p></div></dialog>
 <script id="summary-data" type="application/octet-stream">$summaryB64</script>
 <script id="full-data" type="application/octet-stream">$fullB64</script>
 $script
 "@
-ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.3' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
+ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.4' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
 if ($OpenReport) {Invoke-Item (Join-Path $OutputDirectory 'Report.html')}
