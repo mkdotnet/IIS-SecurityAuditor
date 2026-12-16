@@ -70,3 +70,20 @@ Unblock-File .\Audit-IISSecurity.ps1
 - Download full JSON تمام اطلاعات و جزئیات همه سرورها را ذخیره می‌کند. Download filtered JSON رکوردهای کامل خلاصه سرورهای فیلترشده را ذخیره می‌کند؛ ستون مخفی به معنی حذف اطلاعات نیست.
 - اگر WUA از راه دور خطا بدهد و جمع‌آورنده محلی موفق شود، خطای اولیه دیگر در Notes هشدار تکراری ایجاد نمی‌کند. ستون WuaDirectStatus تلاش اولیه و WuaRebootStatus نتیجه نهایی را نشان می‌دهد.
 - گزارش HTML کاملاً آفلاین است و اطلاعات تفصیلی را در خود دارد. آن را محرمانه نگه دارید.
+
+## اجرای مستقل روی یک سرور خارج از دامین (Workgroup)
+
+فایل Audit-IISSecurity.ps1 را روی سرور مقصد کپی و سورس آن را بررسی کنید. Windows PowerShell 5.1 نسخه ۶۴ بیتی را با Run as Administrator در پوشه اسکریپت باز کنید. اجرای محلی به عضویت دامین، Active Directory، RSAT، Kerberos، WinRM یا نصب Git وابسته نیست.
+
+```powershell
+# بررسی سریع
+.\Audit-IISSecurity.ps1 -Local -FastOnly -OpenReport
+
+# بررسی کامل همراه با جست‌وجوی آپدیت‌ها
+.\Audit-IISSecurity.ps1 -Local -OpenReport
+
+# بررسی کامل همراه با بررسی اولیه آثار نفوذ در ۳۰ روز گذشته
+.\Audit-IISSecurity.ps1 -Local -ThreatHunt -HuntDays 30 -OpenReport
+```
+
+فقط همان سرور بررسی می‌شود. در حالت Local، محدودیت COM ناشی از WinRM وجود ندارد؛ البته سایر خطاهای محلی WUA ممکن است رخ دهند. نیازی به LocalWuaCollector و ایجاد Scheduled Task نیست. اسکن کامل آنلاین نیازمند دسترسی به منبع تنظیم‌شده Windows Update یا WSUS است. اگر سرور مرورگر ندارد (مثلاً Server Core)، پارامتر OpenReport را حذف کنید و گزارش را در سیستم مدیریتی مجاز باز کنید. گزارش HTML به‌صورت آفلاین کار می‌کند. فایل‌های گزارش محرمانه هستند. اسکریپت هیچ آپدیتی نصب نمی‌کند و سرور را ری‌استارت نمی‌کند.
