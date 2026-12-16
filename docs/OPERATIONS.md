@@ -120,3 +120,7 @@ Local execution targets only the current computer. The WUA reboot flag is querie
 ## v2.4 IP and help controls
 
 IPv4 is visible in the essential view; choose IPv6 address or IP inventory for additional evidence. The target-local CIM adapter query does not use controller DNS resolution. Multiple addresses can be normal; no management address is inferred. Help: فارسی / Help: English switches the explanatory text without changing English column names or status values, including while a dialog is open. No translation service or network access is needed.
+
+## Optional network discovery (v2.5)
+
+See [network discovery guide](NETWORK-DISCOVERY.md) for all parameters, authorized CIDR selection, Nmap/native fallback, DHCP/import enrichment and examples. The feature is off by default. It runs on the controller and never adds discovered hosts to audit target selection. Do not enable automatic scopes when connected to unauthorized VPN or virtual networks. Provider queries may take longer than the active probe budget.
