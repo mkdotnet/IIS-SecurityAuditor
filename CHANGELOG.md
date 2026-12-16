@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.4.1 — 2026-12-16
+
+### Improved
+- Rewrote Persian descriptions and recommended actions for all 78 columns, 68 enumerated statuses, and dynamic values in clear, natural Persian for Windows/network administrators.
+- Clarified distinctions between successful collection and a secure result, verified patch chronology and general reboot requirements, incomplete evidence and negative indicators, and initial versus final WUA results.
+- Retained English titles, identifiers and status codes, and fully offline operation.
+
+### Scope
+- Text and help presentation only; no changes to audit collection logic, CVE baselines or export schema.
+
+
 ## 2.4 — 2026-12-16
 
 ### Added
