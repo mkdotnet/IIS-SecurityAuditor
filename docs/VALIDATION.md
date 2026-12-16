@@ -83,3 +83,7 @@ Run `./tests/Test-NetworkDiscovery.ps1` in Windows PowerShell 5.1 and PowerShell
 ## v2.6 OS classification
 
 Synthetic discovery tests exercise OS-family classification, Nmap OS XML, weak and competing matches, conflict handling and the mocked optional pass. Verify on an authorized small subnet with Nmap/Npcap present, absent and unprivileged; check that a Windows-only view never removes unknown hosts from exports. Real fingerprinting/browser integration is not exercised by synthetic CI.
+
+## v2.7 preview
+
+`tests/Test-MsrcAssessment.ps1` exercises synthetic CVRF normalization, product mapping, KB conflicts, explicit same-branch build comparison, Framework component matching, SDK/runtime separation, EOL and offline pipeline. `tests/Test-MsrcLive.ps1` separately retrieves official public metadata. Follow [manual acceptance tests](MSRC-ASSESSMENT.md#acceptance-tests-before-merge); neither suite substitutes for a real Windows pilot.

@@ -23,3 +23,8 @@ Servers.txt
 *.zip
 .vscode/
 .idea/
+
+# Extended audit output / downloaded metadata
+ExtendedAssessment.json
+release-index.json
+????-???.xml

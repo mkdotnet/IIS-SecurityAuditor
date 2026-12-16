@@ -47,3 +47,7 @@ In v2.4, the worker queries IP-enabled network adapters locally via CIM and expo
 ## Optional controller-side network discovery
 
 The single-file controller builds an authorized bounded IPv4 address plan from explicit CIDRs or private configured adapter subnets. It combines pre/post neighbor cache, existing audit identity, optional DHCP/import data, Nmap host discovery (native parallel fallback), bounded name resolution and AD candidate correlation. Results remain independent of patch audit rows and are embedded as base64 JSON with a separate safe DOM table. See [network discovery architecture and limitations](NETWORK-DISCOVERY.md).
+
+## v2.7 preview: advisory engine
+
+The existing worker collects modern runtime and hosting evidence plus installed KBs; the controller optionally retrieves official CVRF and release-index metadata. The new parser, product mapping and assessment functions are independent of legacy Overall. [Design and acceptance guide](MSRC-ASSESSMENT.md).

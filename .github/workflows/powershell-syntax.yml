@@ -25,3 +25,19 @@ jobs:
       - name: Network discovery synthetic tests (PowerShell 7)
         shell: pwsh
         run: .\tests\Test-NetworkDiscovery.ps1
+      - name: MSRC and runtime synthetic tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\Test-MsrcAssessment.ps1
+      - name: MSRC and runtime synthetic tests (PowerShell 7)
+        shell: pwsh
+        run: .\tests\Test-MsrcAssessment.ps1
+  msrc-live:
+    # Only for the preview branch. Public metadata only; independent of deterministic tests.
+    if: github.ref == 'refs/heads/msrc-cve-engine-v2.7' || github.head_ref == 'msrc-cve-engine-v2.7'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Official MSRC and .NET metadata smoke test
+        shell: pwsh
+        run: |
+          .\tests\Test-MsrcLive.ps1 -Month '2026-Dec' -ExpectedCve @('CVE-2026-142748','CVE-2026-105519','CVE-2026-145705','CVE-2026-128008','CVE-2026-128142','CVE-2026-128170','CVE-2026-128183','CVE-2026-128254','CVE-2026-145297','CVE-2026-127973','CVE-2026-128002','CVE-2026-128288','CVE-2026-128174','CVE-2026-133293','CVE-2026-135352','CVE-2026-139922','CVE-2026-133290','CVE-2026-133284','CVE-2026-133301','CVE-2026-133297')

@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  Version 2.6 | Windows patch and IIS security audit, baseline 2026-12-16.
+  Version 2.7-preview | Windows patch and IIS security audit, baseline 2026-12-16.
   No OS allowlist for inventory/WUA. Unknown CVE baselines remain REVIEW.
   Requires Windows PowerShell 5.1 or compatible Windows host.
   References: https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update
@@ -38,6 +38,11 @@ param(
     [ValidateRange(0,4096)][int]$DiscoveryAdDnsMaxNames=1024, # 0 disables optional AD forward-name correlation
     [string[]]$DiscoveryDhcpServer,
     [string[]]$DiscoveryInventoryCsv,
+    [switch]$MsrcAssessment,
+    [string[]]$MsrcMonth,
+    [string[]]$MsrcCvrfPath,
+    [string]$DotNetReleaseIndexPath,
+    [ValidateRange(5,120)][int]$AdvisoryTimeoutSeconds=45,
     [switch]$ThreatHunt,
     [ValidateRange(1,90)][int]$HuntDays = 30,
     [switch]$OpenReport,
@@ -46,6 +51,8 @@ param(
     [string]$OutputDirectory = (Join-Path $PWD ('IIS-Audit-' + (Get-Date -Format 'yyyyMMdd-HHmmss')))
 )
 $ErrorActionPreference = 'Stop'
+if (($MsrcMonth -or $MsrcCvrfPath -or $DotNetReleaseIndexPath) -and -not $MsrcAssessment) {throw 'MSRC source parameters require -MsrcAssessment.'}
+if (@($MsrcMonth).Count + @($MsrcCvrfPath).Count -gt 12) {throw 'Select at most 12 MSRC source documents per run.'}
 if (($DiscoveryOSDetection -or $DiscoveryWindowsOnly) -and -not $NetworkDiscovery) {throw 'DiscoveryOSDetection and DiscoveryWindowsOnly require -NetworkDiscovery.'}
 $worker = {
     param([bool]$SkipScan,[bool]$Hunt,[int]$Days,[bool]$IsRemote=$false,[bool]$UseLocalWuaCollector=$false)
@@ -249,6 +256,58 @@ $worker = {
         $cim = Get-CimInstance Win32_OperatingSystem
         try {$cs=Get-CimInstance Win32_ComputerSystem -ErrorAction Stop; $r.ComputerDomain=[string]$cs.Domain; $r.PartOfDomain=[bool]$cs.PartOfDomain} catch { }
         $r.OS = $cim.Caption; $r.Edition = $os.EditionID
+        $r['OSArchitecture']=[string]$cim.OSArchitecture
+        $r['InstallationType']=[string]$os.InstallationType
+        $r['OSBuildVerified']=($null -ne $os.UBR)
+        $r['ModernRuntimeStatus']='SUCCESS'
+        $r['ModernRuntimes']=@();$r['HostingBundles']=@();$r['AncmModules']=@()
+        # Read inventory only: never launch discovered executables.
+        $roots=@{}
+        try {
+            foreach ($entry in @(@{Path=$env:ProgramFiles;Arch='native'},@{Path=[Environment]::GetEnvironmentVariable('ProgramFiles(x86)');Arch='x86'},@{Path=$env:ProgramW6432;Arch='native'})) {
+                if ($entry.Path) {
+                    $p=Join-Path $entry.Path 'dotnet'
+                    if (Test-Path -LiteralPath $p -PathType Container) {$roots[$p]=$entry.Arch}
+                }
+            }
+            foreach ($reg in @('HKLM:\SOFTWARE\dotnet\Setup\InstalledVersions','HKLM:\SOFTWARE\WOW6432Node\dotnet\Setup\InstalledVersions')) {
+                if (Test-Path -LiteralPath $reg) {
+                    foreach ($arch in @(Get-ChildItem -LiteralPath $reg -ErrorAction Stop)) {
+                        $loc=(Get-ItemProperty -LiteralPath $arch.PSPath -Name InstallLocation -ErrorAction SilentlyContinue).InstallLocation
+                        if ($loc -and $loc -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $loc -PathType Container)) {$roots[$loc.TrimEnd('\')]=$arch.PSChildName}
+                    }
+                }
+            }
+            foreach ($root in $roots.Keys) {
+                foreach ($product in @('Microsoft.NETCore.App','Microsoft.AspNetCore.App','Microsoft.WindowsDesktop.App')) {
+                    $shared=Join-Path $root "shared\$product"
+                    if (-not (Test-Path -LiteralPath $shared -PathType Container)) {continue}
+                    foreach ($dir in @(Get-ChildItem -LiteralPath $shared -Directory -ErrorAction Stop | Where-Object Name -match '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$')) {
+                        $r.ModernRuntimes+=@([pscustomobject]@{Product=$product;Version=$dir.Name;Architecture=$roots[$root];Path=$dir.FullName;Evidence='SHARED_DIRECTORY'})
+                    }
+                }
+            }
+        } catch {$r.ModernRuntimeStatus='PARTIAL';$notes.Add("Modern runtime inventory: $($_.Exception.Message)")}
+        try {
+            foreach ($reg in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
+                if (Test-Path -LiteralPath $reg) {
+                    foreach ($p in @(Get-ItemProperty -Path "$reg\*" -ErrorAction Stop | Where-Object {$_.DisplayName -match '(?i)(Windows Server Hosting|Hosting Bundle|ASP\.NET Core Module)'})) {
+                        $r.HostingBundles+=@([pscustomobject]@{Name=[string]$p.DisplayName;Version=[string]$p.DisplayVersion;Evidence='UNINSTALL_REGISTRY'})
+                    }
+                }
+            }
+        } catch {$r.ModernRuntimeStatus='PARTIAL';$notes.Add('Hosting bundle registry inventory incomplete.')}
+        try {
+            foreach ($pf in @($env:ProgramFiles,$env:ProgramW6432,([Environment]::GetEnvironmentVariable('ProgramFiles(x86)'))) | Where-Object {$_} | Sort-Object -Unique) {
+                foreach ($rel in @('IIS\Asp.Net Core Module\V2\aspnetcorev2.dll','IIS\Asp.Net Core Module\V2\aspnetcorev2_inprocess.dll','IIS\Asp.Net Core Module\V2\aspnetcorev2_outofprocess.dll','IIS\Asp.Net Core Module\aspnetcore.dll')) {
+                    $p=Join-Path $pf $rel
+                    if (Test-Path -LiteralPath $p -PathType Leaf) {
+                        $v=(Get-Item -LiteralPath $p -ErrorAction Stop).VersionInfo
+                        $r.AncmModules+=@([pscustomobject]@{Path=$p;FileVersion=[string]$v.FileVersion;ProductVersion=[string]$v.ProductVersion;Evidence='MODULE_FILE'})
+                    }
+                }
+            }
+        } catch {$r.ModernRuntimeStatus='PARTIAL';$notes.Add('ANCM inventory incomplete.')}
         $b = [int]$os.CurrentBuild; $u = [int]$os.UBR; $isServer = ($cim.ProductType -ne 1); $hasUBR = ($null -ne $os.UBR)
         $r.Build = "$b.$u"; $r.LastBoot = Format-LocalEvidenceTime $cim.LastBootUpTime; $r.LastBootUtc=(Convert-EvidenceUtc $cim.LastBootUpTime $false).ToString('o')
         try {
@@ -283,6 +342,7 @@ $worker = {
         try { $qfe = @(Get-HotFix); $qfeOK = $true }
         catch { $notes.Add("Get-HotFix: $($_.Exception.Message)") }
         $qfeIds = @($qfe | ForEach-Object { $_.HotFixID })
+        $r['InstalledKBs']=@($qfeIds);$r['InstalledKBCoverage']=if ($qfeOK) {'SUCCESS'} else {'UNAVAILABLE'}
         # OS-specific baseline; inventory and WUA remain available on every Windows build.
         $win = @{
             14393=@(9784,'KB5143581'); 17763=@(9625,'KB5143582');
@@ -668,6 +728,43 @@ $worker = {
                 if ($r.DotNetKB -and @($missing | Where-Object { ($_.KB -split ';') -contains $r.DotNetKB }).Count -gt 0) { $r.DotNetStatus='MISSING'; $r.CVE142748='MISSING' }
             } catch { $r.ScanStatus='FAILED'; $notes.Add("WUA search: $($_.Exception.Message)") }
         }
+        # December 15 guidance: bounded passive campaign triage; no remediation.
+        if ($Hunt -and $r.IIS -eq 'INSTALLED') {
+            $knownHashes=@('3915ffe2f8f9bf922b3c2932bc36567d3502eb3d4ea39c6227ebb178715e5647','9a58148e4e1c76300bfb963558d0c8a66bee0a7f8a724ec91b6b3b05c0081b83','02c28d2dc4913434607a15947b93dc7c6185f7009f190bac8fc648e2d681fd41','31ded54b265bfca16fcf092de87066e39c57c492a80ad967b5d4cc21998c7ac3')
+            $suspectNames=@('iis.exe','iisadmin.exe.exe','iisadmin.exe','dllhost.exe','dll.exe','sihosts.exe')
+            try {
+                $paths=@(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {$_.Name -in $suspectNames -and $_.ExecutablePath -match '^[A-Za-z]:\\'} | Select-Object -ExpandProperty ExecutablePath -Unique)
+                if ($paths.Count -gt 100) {$r.HuntStatus='PARTIAL';$notes.Add('Campaign process hash cap reached.')}
+                foreach ($p in @($paths | Select-Object -First 100)) {
+                    try {
+                        $item=Get-Item -LiteralPath $p -ErrorAction Stop
+                        if ($item.Length -gt 100MB -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {$r.HuntStatus='PARTIAL';continue}
+                        $hash=(Get-FileHash -LiteralPath $p -Algorithm SHA256 -ErrorAction Stop).Hash
+                        if ($hash -in $knownHashes) {Add-Finding 'ThreatHunt' 'High' $p "Microsoft Dec 15 campaign SHA256 match: $hash"}
+                        elseif ($item.Name -in @('iis.exe','iisadmin.exe.exe','iisadmin.exe','dll.exe','sihosts.exe')) {Add-Finding 'ThreatHunt' 'Review' $p 'Campaign-associated filename; name alone does not establish compromise.'}
+                    } catch {$r.HuntStatus='PARTIAL'}
+                }
+            } catch {$r.HuntStatus='PARTIAL';$notes.Add('Campaign process inventory unavailable.')}
+            try {
+                $tasks=@(Get-ScheduledTask -ErrorAction Stop)
+                foreach ($task in @($tasks | Select-Object -First 3000)) {
+                    foreach ($action in @($task.Actions)) {
+                        $exe=[IO.Path]::GetFileName(([string]$action.Execute).Trim('"'))
+                        if ($exe -in @('iis.exe','iisadmin.exe.exe','iisadmin.exe','dll.exe','sihosts.exe')) {Add-Finding 'ThreatHunt' 'Review' "$($task.TaskPath)$($task.TaskName)" "Scheduled task executes campaign-associated filename: $exe; validate legitimacy."}
+                    }
+                }
+                if ($tasks.Count -gt 3000) {$r.HuntStatus='PARTIAL';$notes.Add('Campaign scheduled-task cap reached.')}
+            } catch {$r.HuntStatus='PARTIAL';$notes.Add('Campaign scheduled-task inspection unavailable.')}
+            try {
+                if (Get-Command Get-MpThreat -ErrorAction SilentlyContinue) {
+                    $hits=@(Get-MpThreat -ErrorAction Stop | Where-Object {$_.ThreatName -match '(?i)IISNemes|IISMemLeak|IISAuthBypass|Convagent\.(DA|DB)'})
+                    foreach ($threat in @($hits | Select-Object -First 200)) {
+                        Add-Finding 'ThreatHunt' 'High' 'Microsoft Defender' ("Recorded related detection: "+$threat.ThreatName+"; correlate timestamp and remediation.")
+                    }
+                    if ($hits.Count -gt 200) {$r.HuntStatus='PARTIAL';$notes.Add('Campaign Defender detection cap reached.')}
+                } else {$r.HuntStatus='PARTIAL';$notes.Add('Defender threat history not available.')}
+            } catch {$r.HuntStatus='PARTIAL';$notes.Add('Defender threat history read failed.')}
+        }
         $r.UpdateAssessment=if ($SkipScan) {'NOT_RUN'} elseif ($r.ScanStatus -ne 'SUCCESS') {'SCAN_INCOMPLETE'} elseif ($r.MissingSecurity -gt 0) {'SECURITY_UPDATES_OFFERED'} elseif ($r.MissingSoftware -gt 0) {'OTHER_UPDATES_OFFERED'} else {'NO_UPDATES_OFFERED_BY_CONFIGURED_SOURCE'}
         if ($r.WindowsStatus -eq 'MISSING' -or $r.CVE142748 -eq 'MISSING' -or $r.CVE145705 -eq 'MISSING' -or $r.MissingSecurity -gt 0) { $r.Overall='UPDATE_REQUIRED' }
         elseif ($r.PendingReboot) { $r.Overall='REBOOT_REVIEW' }
@@ -681,6 +778,208 @@ $worker = {
     } catch { $r.Overall='AUDIT_ERROR'; $notes.Add($_.Exception.Message) }
     $r.Notes = $notes -join ' | '; $r.MissingUpdates = @($missing.ToArray()); $r.Files=@($files.ToArray()); $r.Apps=@($apps.ToArray()); $r.Workers=@($workers.ToArray()); $r.Findings=@($findings.ToArray()); $r.FindingsCount=$findings.Count; $r.HighFindingsCount=@($findings | Where-Object Severity -eq 'High').Count
     [pscustomobject]$r
+}
+
+
+# MSRC CVRF preview engine. Advisory data is never executed or used as a URL.
+function Read-MsrcCvrf([string]$Content,[string]$Document) {
+    $settings=New-Object Xml.XmlReaderSettings
+    $settings.DtdProcessing=[Xml.DtdProcessing]::Prohibit;$settings.XmlResolver=$null;$settings.MaxCharactersInDocument=60000000
+    $reader=[Xml.XmlReader]::Create((New-Object IO.StringReader($Content)),$settings)
+    try {$xml=New-Object Xml.XmlDocument;$xml.XmlResolver=$null;$xml.Load($reader)} finally {$reader.Dispose()}
+    if ($xml.DocumentElement.LocalName -ne 'cvrfdoc') {throw 'Expected CVRF XML document'}
+    $products=@{}
+    foreach ($p in $xml.SelectNodes("/*[local-name()='cvrfdoc']/*[local-name()='ProductTree']//*[local-name()='FullProductName']")) {
+        $id=$p.GetAttribute('ProductID')
+        if (-not $id -or -not $p.InnerText.Trim()) {continue}
+        if ($products.ContainsKey($id) -and $products[$id] -ne $p.InnerText.Trim()) {throw "Conflicting CVRF ProductID: $id"}
+        $products[$id]=$p.InnerText.Trim()
+    }
+    $vulns=@($xml.SelectNodes("/*[local-name()='cvrfdoc']/*[local-name()='Vulnerability']"))
+    if (-not $products.Count -or -not $vulns.Count) {throw 'Missing CVRF product tree or vulnerabilities'}
+    $revision=$xml.SelectSingleNode("/*/*[local-name()='DocumentTracking']/*[local-name()='CurrentReleaseDate']")
+    foreach ($v in $vulns) {
+        $cve=[string]$v.SelectSingleNode("./*[local-name()='CVE']").InnerText
+        $title=[string]$v.SelectSingleNode("./*[local-name()='Title']").InnerText
+        if ($cve -notmatch '^CVE-\d{4}-\d{4,}$') {continue}
+        # Product/feature scope, not fixed CVE IDs. Include future advisories with matching terminology.
+        if ($title -notmatch '(?i)\b(IIS|Internet Information Services|HTTP\.sys|HTTP Protocol Stack|ASP\.NET|\.NET Framework|\.NET|QUIC)\b' -and $title -notmatch '(?i)(^|\s)\.NET\b') {continue}
+        $affected=@($v.SelectNodes("./*[local-name()='ProductStatuses']/*[local-name()='Status' and @Type='Known Affected']/*[local-name()='ProductID']") | ForEach-Object {$_.InnerText} | Sort-Object -Unique)
+        if (-not $affected.Count) {
+            [pscustomobject]@{CVE=$cve;Title=$title;ProductID='';ProductName='';Severity='Unknown';KB='';FixedBuild='';Document=$Document;Revision=[string]$revision.InnerText;SourceStatus='NO_AFFECTED_PRODUCTS'}
+            continue
+        }
+        foreach ($id in $affected) {
+            $name=[string]$products[$id]
+            $severity=@($v.SelectNodes("./*[local-name()='Threats']/*[local-name()='Threat' and @Type='Severity']") | Where-Object {@($_.SelectNodes("./*[local-name()='ProductID']") | ForEach-Object {$_.InnerText}) -contains $id} | ForEach-Object {$_.SelectSingleNode("./*[local-name()='Description']").InnerText} | Sort-Object -Unique) -join '; '
+            if (-not $severity) {$severity='Unknown'}
+            $fixes=@($v.SelectNodes("./*[local-name()='Remediations']/*[local-name()='Remediation' and @Type='Vendor Fix']") | Where-Object {@($_.SelectNodes("./*[local-name()='ProductID']") | ForEach-Object {$_.InnerText}) -contains $id})
+            if (-not $fixes.Count) {
+                [pscustomobject]@{CVE=$cve;Title=$title;ProductID=$id;ProductName=$name;Severity=$severity;KB='';FixedBuild='';Document=$Document;Revision=[string]$revision.InnerText;SourceStatus=if ($name) {'NO_VENDOR_FIX'} else {'UNKNOWN_PRODUCT_ID'}}
+                continue
+            }
+            foreach ($fix in $fixes) {
+                $description=[string]$fix.SelectSingleNode("./*[local-name()='Description']").InnerText
+                $kb=if ($description.Trim() -match '^(?:KB)?(\d{6,8})$') {"KB$($Matches[1])"} else {''}
+                $fixed=[string]$fix.SelectSingleNode("./*[local-name()='FixedBuild']").InnerText
+                [pscustomobject]@{CVE=$cve;Title=$title;ProductID=$id;ProductName=$name;Severity=$severity;KB=$kb;FixedBuild=$fixed;Document=$Document;Revision=[string]$revision.InnerText;SourceStatus=if ($name) {'VENDOR_FIX'} else {'UNKNOWN_PRODUCT_ID'}}
+            }
+        }
+    }
+}
+function Get-MsrcServerProduct($Data) {
+    # Conservative server mapping only. Never infer a client, ESU, Azure or Hotpatch branch.
+    if (-not $Data.OSBuildVerified -or $Data.Build -notmatch '^(\d+)\.\d+$') {return ''}
+    $build=[int]$Matches[1]
+    $year=switch ($build) {14393 {'2016'} 17763 {'2019'} 20348 {'2022'} 26100 {'2025'} default {''}}
+    if (-not $year -or [string]$Data.OS -notmatch "Windows Server $year\b" -or [string]$Data.Edition -notmatch '^(ServerStandard|ServerDatacenter)(Core)?$') {return ''}
+    $suffix=switch ([string]$Data.InstallationType) {'Server Core' {' (Server Core installation)'} 'Server' {''} default {'?'}}
+    if ($suffix -eq '?') {return ''}
+    "Windows Server $year$suffix"
+}
+function Get-MsrcFrameworkMatch($Data,[string]$ProductName) {
+    $osProduct=Get-MsrcServerProduct $Data
+    if (-not $osProduct) {return $false}
+    # Only explicit framework/OS names. Combined 3.5 + 4.x product rows require both.
+    if ($ProductName -notmatch '^(?:Microsoft )?\.NET Framework (3\.5|4\.\d+(?:\.\d+)?)(?: AND (4\.\d+(?:\.\d+)?))? on (.+)$') {return $false}
+    $first=$Matches[1];$second=$Matches[2];$os=$Matches[3]
+    if ($os -ne $osProduct) {return $false}
+    if ($first -eq '3.5') {
+        return ($Data.Net35 -eq 'INSTALLED' -and (-not $second -or $Data.Framework -eq $second))
+    }
+    return (-not $second -and $Data.Framework -eq $first)
+}
+function Get-MsrcRuntimeMatch($Runtime,[string]$ProductName) {
+    if ($Runtime.Version -notmatch '^(\d+\.\d+)\.\d+$') {return ''}
+    $channel=$Matches[1]
+    # Explicit product names only; generic .NET rows are channel-level evidence, not runtime proof.
+    if ($ProductName -notmatch '^(?:Microsoft )?(\.NET|\.NET Core|ASP\.NET Core)(?: Runtime)? (\d+\.\d+)(?: (?:on|for) Windows)?$') {return ''}
+    $family=$Matches[1];$version=$Matches[2]
+    if ($version -ne $channel) {return ''}
+    if ($family -eq 'ASP.NET Core' -and $Runtime.Product -ne 'Microsoft.AspNetCore.App') {return ''}
+    if ($family -ne 'ASP.NET Core' -and $Runtime.Product -ne 'Microsoft.NETCore.App') {return ''}
+    if ($ProductName -match '(?i)\bRuntime\b') {return 'EXPLICIT_RUNTIME'}
+    return 'CHANNEL_CANDIDATE'
+}
+function Get-MsrcRuntimeCveAssessment($Runtime,$Rule,$ReleaseIndex) {
+    $match=Get-MsrcRuntimeMatch $Runtime $Rule.ProductName
+    $status='RUNTIME_APPLICABILITY_REVIEW';$evidence='Product channel matches; verify exact component, affected range and platform in advisory.'
+    if ($match -eq 'EXPLICIT_RUNTIME' -and $Rule.SourceStatus -eq 'VENDOR_FIX' -and $Rule.FixedBuild -match '^\d+\.\d+\.\d+$' -and $Runtime.Version -match '^(\d+\.\d+)\.\d+$') {
+        $channel=$Matches[1]
+        $metadata=@($ReleaseIndex.'releases-index' | Where-Object {$_.'channel-version' -eq $channel})
+        # CVRF may publish SDK build numbers. Never compare a generic SDK threshold to runtime.
+        if ($metadata.Count -eq 1 -and $Rule.FixedBuild -eq [string]$metadata[0].'latest-runtime') {
+            $status=if ([version]$Runtime.Version -lt [version]$Rule.FixedBuild) {'BELOW_RUNTIME_FIX'} else {'RUNTIME_FIX_VERSION_MET'}
+            $evidence='Explicit runtime product and single vendor fixed version corroborated by official release index. Installed directory evidence only; app-specific applicability and loaded version remain unverified.'
+        }
+    }
+    [pscustomobject]@{Status=$status;Evidence=$evidence}
+}
+function Get-MsrcAssessment($Data,$Rule) {
+    $name=[string]$Rule.ProductName;$product=Get-MsrcServerProduct $Data
+    $status='PRODUCT_MAPPING_REVIEW';$evidence='No verified exact product/servicing mapping.'
+    if ($Data.Overall -in @('REMOTE_FAILED','AUDIT_ERROR')) {return [pscustomobject]@{Status='AUDIT_UNAVAILABLE';Evidence='Target audit did not complete.'}}
+    $frameworkMatch=Get-MsrcFrameworkMatch $Data $name
+    if (($product -and $name -eq $product) -or $frameworkMatch) {
+        if ($Rule.SourceStatus -ne 'VENDOR_FIX') {$status='NO_VENDOR_FIX_REVIEW';$evidence='No applicable vendor-fix entry in this document.'}
+        elseif ($Rule.KB -and @($Data.MissingUpdates | Where-Object {($_.KB -split ';') -contains $Rule.KB}).Count) {
+            $status=if ($Data.InstalledKBs -contains $Rule.KB) {'CONFLICTING_KB_EVIDENCE'} else {'UPDATE_OFFERED'};$evidence='Matching KB offered by configured update source; reconcile with installed evidence if conflicting.'
+        } elseif ($Rule.KB -and $Data.InstalledKBs -contains $Rule.KB) {
+            $status='KB_PRESENT';$evidence='Exact product-linked KB appears in installed QFE inventory; reboot remains separate.'
+        } elseif (-not $frameworkMatch -and $product -notmatch '2025' -and $Rule.FixedBuild -match '^10\.0\.(\d+)\.(\d+)$') {
+            $fixedBase=$Matches[1];$fixedUbr=$Matches[2]
+            if ($Data.Build -match '^(\d+)\.(\d+)$' -and $Matches[1] -eq $fixedBase) {
+                $status=if ([long]$Matches[2] -ge [long]$fixedUbr) {'FIX_BUILD_MET'} else {'BELOW_FIXED_BUILD'}
+                $evidence='Compared same Windows Server build family against explicit single vendor FixedBuild; patch activation not established.'
+            } else {$status='SERVICING_BRANCH_REVIEW';$evidence='FixedBuild and installed build family differ.'}
+        } else {$status='KB_OR_BRANCH_REVIEW';$evidence='No exact KB evidence; composite/missing build or Windows Server 2025 servicing branch requires review.'}
+    }
+    [pscustomobject]@{Status=$status;Evidence=$evidence}
+}
+function Get-ModernRuntimeAssessment($Runtime,$ReleaseIndex,[datetime]$AsOf) {
+    $status='RELEASE_DATA_UNAVAILABLE';$latest='';$end='';$channel=''
+    if ($Runtime.Version -match '^(\d+)\.(\d+)\.(\d+)$') {
+        $channel="$($Matches[1]).$($Matches[2])"
+        $match=@($ReleaseIndex.'releases-index' | Where-Object {$_.'channel-version' -eq $channel})
+        if ($ReleaseIndex -and $match.Count -eq 1) {
+            $latest=[string]$match[0].'latest-runtime';$end=[string]$match[0].'eol-date'
+            $date=[datetime]::MinValue
+            if ($match[0].'support-phase' -eq 'eol' -or ($end -match '^\d{4}-\d{2}-\d{2}$' -and [datetime]::TryParseExact($end,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date) -and $AsOf.Date -gt $date.Date)) {$status='OUT_OF_SUPPORT'}
+            elseif ($latest -match '^\d+\.\d+\.\d+$' -and $latest.StartsWith("$channel.")) {
+                $status=if ([version]$Runtime.Version -lt [version]$latest) {'UPDATE_AVAILABLE'} else {'LATEST_RECORDED_OR_NEWER'}
+            } else {$status='RELEASE_VERSION_REVIEW'}
+        } elseif ($ReleaseIndex) {$status='CHANNEL_NOT_LISTED'}
+    } else {$status='PRERELEASE_OR_VERSION_REVIEW'}
+    [pscustomobject]@{Channel=$channel;LatestRuntime=$latest;EndOfSupport=$end;Status=$status}
+}
+function Invoke-ExtendedAssessment {
+    param([object[]]$AuditDetails,[switch]$Enabled,[string[]]$Months,[string[]]$CvrfPaths,[string]$ReleasePath,[int]$Timeout=45)
+    $sources=New-Object 'System.Collections.Generic.List[object]';$rules=New-Object 'System.Collections.Generic.List[object]'
+    $cves=New-Object 'System.Collections.Generic.List[object]';$runtime=New-Object 'System.Collections.Generic.List[object]';$hosting=New-Object 'System.Collections.Generic.List[object]'
+    $index=$null
+    if ($Enabled) {
+        if (-not $Months.Count -and -not $CvrfPaths.Count) {$Months=@([datetime]::UtcNow.ToString('yyyy-MMM',[Globalization.CultureInfo]::InvariantCulture))}
+        $requested=@()
+        foreach ($month in @($Months | Sort-Object -Unique)) {
+            if ($month -notmatch '^\d{4}-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$') {$sources.Add([pscustomobject]@{Source=$month;Status='INVALID_MONTH';Detail='Expected yyyy-MMM.'});continue}
+            $requested+=@([pscustomobject]@{Location="https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/$month";Online=$true})
+        }
+        foreach ($path in @($CvrfPaths | Sort-Object -Unique)) {$requested+=@([pscustomobject]@{Location=$path;Online=$false})}
+        foreach ($request in $requested) {
+            try {
+                if ($request.Online) {
+                    $raw=(Invoke-WebRequest -UseBasicParsing -Uri $request.Location -Headers @{Accept='application/xml'} -TimeoutSec $Timeout -MaximumRedirection 0 -ErrorAction Stop).Content
+                } else {$raw=Get-Content -LiteralPath $request.Location -Raw -Encoding UTF8 -ErrorAction Stop}
+                $parsed=@(Read-MsrcCvrf -Content ([string]$raw) -Document $request.Location)
+                foreach ($r in $parsed) {$rules.Add($r)}
+                $sha=[Security.Cryptography.SHA256]::Create();try {$digest=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$raw))).Replace('-','').ToLowerInvariant()} finally {$sha.Dispose()}
+                $sources.Add([pscustomobject]@{Source=$request.Location;Status=if ($parsed.Count) {'SUCCESS'} else {'NO_MATCHING_ADVISORIES'};Detail="$($parsed.Count) product/fix records";SHA256=$digest;RetrievedUtc=[datetime]::UtcNow.ToString('o');Provenance=if ($request.Online) {'MICROSOFT_HTTPS'} else {'OPERATOR_SUPPLIED_FILE'}})
+            } catch {$sources.Add([pscustomobject]@{Source=$request.Location;Status='FAILED';Detail=$_.Exception.Message})}
+        }
+        # Offline CVRF mode is network-free unless the operator also supplies months.
+        $releaseUrl='https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json'
+        try {
+            if ($ReleasePath) {$index=Get-Content -LiteralPath $ReleasePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json}
+            elseif ($Months.Count) {$index=Invoke-RestMethod -Uri $releaseUrl -TimeoutSec $Timeout -MaximumRedirection 0 -ErrorAction Stop}
+            if ($index -and -not $index.'releases-index') {throw 'Invalid release index'}
+            $sources.Add([pscustomobject]@{Source=if ($ReleasePath) {$ReleasePath} else {$releaseUrl};Status=if ($index) {'SUCCESS'} else {'NOT_REQUESTED_OFFLINE'};Detail='.NET channel support and latest recorded runtime metadata'})
+        } catch {$index=$null;$sources.Add([pscustomobject]@{Source=if ($ReleasePath) {$ReleasePath} else {$releaseUrl};Status='FAILED';Detail=$_.Exception.Message})}
+    }
+    $catalog=@($rules.ToArray() | Sort-Object CVE,ProductID,KB,FixedBuild,Document -Unique)
+    foreach ($item in $AuditDetails) {
+        $d=$item.Data;$product=Get-MsrcServerProduct $d
+        foreach ($rt in @($d.ModernRuntimes | Where-Object {$_})) {
+            $a=Get-ModernRuntimeAssessment $rt $index ([datetime]::UtcNow)
+            $runtime.Add([pscustomobject]@{Target=$item.Target;Product=$rt.Product;Version=$rt.Version;Architecture=$rt.Architecture;Path=$rt.Path;Channel=$a.Channel;LatestRuntime=$a.LatestRuntime;EndOfSupport=$a.EndOfSupport;Status=$a.Status})
+        }
+        foreach ($b in @($d.HostingBundles | Where-Object {$_})) {$hosting.Add([pscustomobject]@{Target=$item.Target;Kind='HOSTING_BUNDLE';Name=$b.Name;Version=$b.Version;Path='';Status='INVENTORY_ONLY'})}
+        foreach ($m in @($d.AncmModules | Where-Object {$_})) {$hosting.Add([pscustomobject]@{Target=$item.Target;Kind='ANCM_MODULE';Name='ASP.NET Core Module';Version=$m.FileVersion;Path=$m.Path;Status='INVENTORY_ONLY'})}
+        # Assess per vendor product/fix, including independent Framework and runtime rows.
+        foreach ($group in @($catalog | Group-Object CVE)) {
+            $emitted=$false
+            foreach ($r in $group.Group) {
+                if (($product -and $r.ProductName -eq $product) -or (Get-MsrcFrameworkMatch $d $r.ProductName)) {
+                    $a=Get-MsrcAssessment $d $r
+                    $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity=$r.Severity;Product=$r.ProductName;InstalledVersion=if ($r.ProductName -match 'Framework') {$d.Framework} else {$d.Build};KB=$r.KB;FixedBuild=$r.FixedBuild;Status=$a.Status;Evidence=$a.Evidence;Document=$r.Document})
+                    $emitted=$true
+                }
+                if ($d.Overall -notin @('REMOTE_FAILED','AUDIT_ERROR')) {
+                    foreach ($rt in @($d.ModernRuntimes | Where-Object {$_})) {
+                        if (-not (Get-MsrcRuntimeMatch $rt $r.ProductName)) {continue}
+                        $a=Get-MsrcRuntimeCveAssessment $rt $r $index
+                        $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity=$r.Severity;Product="$($r.ProductName) [$($rt.Product) / $($rt.Architecture)]";InstalledVersion=$rt.Version;KB=$r.KB;FixedBuild=$r.FixedBuild;Status=$a.Status;Evidence=$a.Evidence;Document=$r.Document})
+                        $emitted=$true
+                    }
+                }
+            }
+            if (-not $emitted) {
+                $r=$group.Group[0]
+                $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity='Unknown';Product=$product;InstalledVersion='';KB='';FixedBuild='';Status=if ($d.Overall -in @('REMOTE_FAILED','AUDIT_ERROR')) {'AUDIT_UNAVAILABLE'} else {'PRODUCT_MAPPING_REVIEW'};Evidence='No exact mapped product; consult catalog and verify applicability. Not proof of absence.';Document=$r.Document})
+            }
+        }
+    }
+    $coverage=if (-not $Enabled) {'NOT_REQUESTED'} elseif (-not $catalog.Count) {'NO_CATALOG'} elseif (@($sources | Where-Object Status -in @('FAILED','INVALID_MONTH')).Count) {'PARTIAL'} else {'CATALOG_LOADED'}
+    [pscustomobject]@{Metadata=[pscustomobject]@{Status=$coverage;Sources=$sources.ToArray();AdvisoryCount=@($catalog | Select-Object -ExpandProperty CVE -Unique).Count;ProductRuleCount=$catalog.Count;Scope='Web stack advisory title selection; conservative Windows Server, Framework and runtime product mapping; runtime channel assessment independent.';RuntimeCoverage=@($AuditDetails | ForEach-Object {[pscustomobject]@{Target=$_.Target;Status=if ($_.Data.ModernRuntimeStatus) {$_.Data.ModernRuntimeStatus} else {'UNAVAILABLE'}}})};Catalog=$catalog;Assessments=$cves.ToArray();Runtimes=$runtime.ToArray();Hosting=$hosting.ToArray()}
 }
 
 # Optional controller-side network inventory. No credential attempts on discovered hosts.
@@ -1316,6 +1615,16 @@ if ($NetworkDiscovery) {
     ConvertTo-Json -InputObject $networkInventory -Depth 10 | Set-Content -Path (Join-Path $OutputDirectory 'NetworkDiscovery.json') -Encoding UTF8
     Write-Host "Network discovery: $($networkInventory.Metadata.Status); $(@($networkInventory.Hosts).Count) observed devices." -ForegroundColor Cyan
 }
+# Extended assessments run on the controller; no inventory is sent to Microsoft.
+$extended=Invoke-ExtendedAssessment -AuditDetails ($details.ToArray()) -Enabled:$MsrcAssessment -Months $MsrcMonth -CvrfPaths $MsrcCvrfPath -ReleasePath $DotNetReleaseIndexPath -Timeout $AdvisoryTimeoutSeconds
+$extendedJson=ConvertTo-Json -InputObject $extended -Depth 12
+$extendedJson | Set-Content -LiteralPath (Join-Path $OutputDirectory 'ExtendedAssessment.json') -Encoding UTF8
+foreach ($export in @(@{Name='CVEAssessment';Rows=$extended.Assessments;Header='Target,CVE,Title,Severity,Product,InstalledVersion,KB,FixedBuild,Status,Evidence,Document'},@{Name='MsrcCatalog';Rows=$extended.Catalog;Header='CVE,Title,ProductID,ProductName,Severity,KB,FixedBuild,Document,Revision,SourceStatus'},@{Name='ModernRuntimes';Rows=$extended.Runtimes;Header='Target,Product,Version,Architecture,Path,Channel,LatestRuntime,EndOfSupport,Status'},@{Name='HostingInventory';Rows=$extended.Hosting;Header='Target,Kind,Name,Version,Path,Status'})) {
+    $path=Join-Path $OutputDirectory ($export.Name+'.csv')
+    if (@($export.Rows).Count) {$export.Rows | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8}
+    else {$export.Header | Set-Content -LiteralPath $path -Encoding UTF8}
+}
+$extendedB64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($extendedJson))
 # Final local reports. No remote upload, external scripts, or network dependencies.
 # Base64 embeds the exact JSON safely: hostile hostnames, event text and paths are data,
 # never interpreted as HTML/JS. Export includes ALL targets and all detailed evidence.
@@ -1355,6 +1664,7 @@ const byId=id=>document.getElementById(id);
 function bytesFromBase64(id){return Uint8Array.from(atob(byId(id).textContent.trim()),c=>c.charCodeAt(0))}
 const data=JSON.parse(new TextDecoder("utf-8").decode(bytesFromBase64("summary-data")));
 const networkData=JSON.parse(new TextDecoder("utf-8").decode(bytesFromBase64("network-data")));
+const extendedData=JSON.parse(new TextDecoder("utf-8").decode(bytesFromBase64("extended-data")));
 const rows=Array.isArray(data)?data:[data];
 // Every exported summary field has a human-readable label, explanation and action.
 const fields={
@@ -2102,12 +2412,12 @@ const statusHelpFa={
 const statusFields=new Set(["IPInventoryStatus","Overall","IIS","WindowsStatus","DotNetStatus","PendingReboot","RestartStatus","SecurityPatchRestartStatus","GeneralRebootStatus","WorkerRestartStatus","WuaRebootStatus","WuaRebootSource","WuaDirectStatus","LocalWuaCleanup","RebootEvidenceCoverage","CBSRebootPending","WindowsUpdateRebootRequired","PendingFileRenameOperations","CBSPackagesPending","WindowsPatchTimePrecision","DotNetPatchTimePrecision","WuaHistoryStatus","SystemEventStatus","OperationalEventStatus","CBSInventoryStatus","UpdateAssessment","CVE142748","CVE105519","CVE145705","Net35","Net35Status","FileStatus","WorkerStatus","ConfigStatus","HuntStatus","ScanStatus","WindowsKBEvidence","DotNetKBEvidence","Framework"]);
 const booleanFields=new Set(["PendingReboot","CBSRebootPending","WindowsUpdateRebootRequired","PendingFileRenameOperations","CBSPackagesPending"]);
 const longFields=new Set(["IPv6Address","OS","Notes","RebootEvidence","InstallEvidence","InstallEvidenceSource","WuaDirectError","WSUS"]);
-const discoveryFieldHelp={"Discovery_IPAddress":["IP address","Scoped IPv4 address with at least one observation.","Verify the address belongs to the expected device before connecting.","آدرس IPv4 دستگاهی است که دست‌کم از یک منبع شناسایی شده است.","پیش از اتصال، مطمئن شوید این آدرس متعلق به دستگاه موردنظر است."],"Discovery_HostName":["Host name","Best available short host name; it may be a DNS label, not a confirmed computer name.","Check name source, confidence and candidates.","معتبرترین نام کوتاهی است که ابزار پیدا کرده است. ممکن است نام ثبت‌شده در DNS باشد، نه نام واقعی رایانه.","منبع نام، میزان اطمینان و نام‌های احتمالی دیگر را بررسی کنید. اگر لازم است، نام واقعی را روی خود دستگاه تأیید کنید."],"Discovery_FQDN":["FQDN","Qualified name obtained from identity evidence; the AD-record FQDN is separate.","Review FQDNSource and ADComputerFQDN in details.","نام کامل دستگاه همراه با نام دامین یا پسوند DNS است که از منابع شناسایی به دست آمده؛ نام ثبت‌شده در AD جداگانه نگهداری می‌شود.","در جزئیات دستگاه، FQDNSource و ADComputerFQDN را مقایسه کنید."],"Discovery_NetBIOSName":["NetBIOS name","NetBIOS name when node-status discovery or imported inventory provides one.","Blank is normal where NetBIOS is disabled or filtered.","نام NetBIOS دستگاه است که در صورت پاسخ‌گویی به درخواست شناسایی یا وجود در فایل اطلاعات تجهیزات ثبت می‌شود.","خالی بودن این ستون در سیستم‌های Linux یا شبکه‌هایی که NetBIOS غیرفعال یا مسدود است طبیعی است."],"Discovery_MACAddress":["MAC address","MAC addresses from neighbor cache, Nmap, DHCP or imported evidence.","Multiple values can indicate stale leases, proxy ARP or address reuse.","آدرس‌های MAC که از جدول همسایگی شبکه، Nmap، DHCP یا فایل اطلاعات تجهیزات به دست آمده‌اند.","اگر چند MAC ثبت شده، احتمال اطلاعات قدیمی، Proxy ARP یا استفاده مجدد از IP را بررسی کنید. در شبکه‌های Routed ممکن است MAC مقصد در دسترس نباشد."],"Discovery_ADMatchStatus":["AD match","Name correlation with the queried AD domain, not authenticated membership.","Review the name evidence and AD catalog coverage.","نتیجه مقایسه نام‌های پیدا شده با رایانه‌های ثبت‌شده در AD است؛ این بررسی عضویت واقعی دستگاه در دامین را ثابت نمی‌کند.","منبع نام و وضعیت خواندن اطلاعات AD را بررسی کنید. اگر عضویت دامین مهم است، آن را روی خود دستگاه تأیید کنید."],"Discovery_AuditStatus":["Audit coverage","Whether discovery links to an existing security audit result by IP or by name only.","Manually audit devices without a reliable result using authorized access.","مشخص می‌کند برای این دستگاه نتیجه ممیزی امنیتی وجود دارد یا فقط نام آن با یکی از مقصدهای ممیزی مطابقت دارد.","اگر نتیجه قابل اتکایی برای دستگاه ندارید، با دسترسی مجاز آن را جداگانه بررسی کنید."],"Discovery_OnlineStatus":["Network observation","A probe response or observation from another source.","Do not infer that an unlisted address is offline.","مشخص می‌کند آیا دستگاه به درخواست شبکه پاسخ داده یا فقط نشانی آن در منبع دیگری مانند DHCP یا ARP پیدا شده است.","پاسخ ندادن به درخواست شبکه یا نبودن در این فهرست را به معنی خاموش بودن دستگاه ندانید."],"Discovery_HostNameSource":["Name source","Source used for the chosen short host name.","Prefer authenticated observations; DNS and inventory are candidates.","منبعی که نام اصلی دستگاه از آن انتخاب شده است.","نام خوانده‌شده از خود دستگاه معتبرتر است. نام‌های DNS و فهرست‌های مدیریتی ممکن است قدیمی باشند."],"Discovery_HostNameConfidence":["Name confidence","Qualitative evidence ranking, not a statistical probability.","Verify medium/low confidence and conflicts.","میزان اطمینان ابزار به نام پیدا شده، بر اساس اعتبار منبع اطلاعات است؛ درصد احتمال نیست.","نام‌هایی با اطمینان متوسط یا پایین و موارد دارای اختلاف را پیش از استفاده به‌عنوان هویت دستگاه بررسی کنید."],"Discovery_IdentityConflict":["Identity conflict","Different short-name candidates or multiple MACs were observed.","Check for stale inventory, proxy ARP or IP reuse.","برای این IP بیش از یک نام کوتاه متفاوت یا چند MAC ثبت شده است.","بررسی کنید آیا اطلاعات قدیمی، Proxy ARP، واگذاری مجدد IP یا وجود چند دستگاه باعث اختلاف شده است."],"Discovery_DiscoverySources":["Discovery sources","All discovery sources contributing to this IP record.","Review source evidence; none alone proves domain membership.","تمام روش‌ها و منابعی است که در شناسایی این IP نقش داشته‌اند.","منابع و جزئیات نام‌های احتمالی را بررسی کنید. هیچ‌یک از این روش‌ها به‌تنهایی عضویت دستگاه در دامین را ثابت نمی‌کند."],"Discovery_OSFamily":["OS family","Best available OS family; Unknown includes conflicts.","Use Unknown filter to review potentially missed Windows systems.","خانواده سیستم‌عامل بر اساس اطلاعات موجود مشخص شده است. اگر اطلاعات کافی نباشد یا منابع با هم اختلاف داشته باشند، Unknown نمایش داده می‌شود.","دستگاه‌های Unknown را هم بررسی کنید؛ ممکن است بعضی از آن‌ها ویندوز باشند."],"Discovery_OperatingSystem":["Operating system","OS name from audit, AD, imported records or Nmap.","Check OS confidence and detection source before relying on the version.","نام سیستم‌عامل از ممیزی، AD، فایل موجودی یا Nmap به دست آمده است.","قبل از استناد به نسخه سیستم‌عامل، منبع اطلاعات و میزان اطمینان را بررسی کنید."],"Discovery_OSConfidence":["OS confidence","Qualitative confidence in OS classification, not probability.","Verify estimates on the actual device when necessary.","میزان اطمینان ابزار به تشخیص سیستم‌عامل است، نه درصد احتمال.","در صورت نیاز، سیستم‌عامل را با دسترسی مجاز روی خود دستگاه تأیید کنید."],"Discovery_OSDetectionStatus":["OS probe","Outcome of optional Nmap OS fingerprinting.","Review missing Nmap, privileges, time limits and unknown results.","نتیجه تلاش اختیاری Nmap برای تشخیص سیستم‌عامل است.","اگر تشخیص موفق نبوده، نصب Nmap و Npcap، دسترسی و محدودیت زمان را بررسی کنید."]};
-const discoveryStatusHelp={"AD_FQDN_MATCH":["An observed name matches a qualified AD name.","Verify the actual device separately.","یک نام پیدا شده با نام کامل یکی از رایانه‌های AD مطابقت دارد.","هویت واقعی و عضویت در دامین را روی خود دستگاه جداگانه تأیید کنید.","neutral"],"AD_SHORT_NAME_MATCH":["Only a short name matches an AD object.","Verify FQDN and identity.","فقط نام کوتاه با یک رایانه ثبت‌شده در AD مطابقت دارد.","نام کامل و هویت دستگاه را تأیید کنید؛ ممکن است دستگاه دیگری با همین نام وجود داشته باشد.","warn"],"NO_AD_MATCH":["No observed name matched the queried AD catalog.","Review other domains or stale DNS and audit manually if authorized.","هیچ‌یک از نام‌های پیدا شده در فهرست AD بررسی‌شده پیدا نشد.","ممکن است دستگاه عضو دامین دیگری باشد یا نام آن درست ثبت نشده باشد. در صورت داشتن مجوز، دستگاه را جداگانه بررسی کنید.","warn"],"NAME_UNKNOWN":["No usable host name was obtained.","Use authorized inventory, local access or DNS/DHCP evidence.","ابزار نتوانسته نام قابل استفاده‌ای برای این IP پیدا کند.","فهرست تجهیزات، DHCP یا DNS را بررسی کنید یا نام دستگاه را با دسترسی مجاز از روی خود آن بخوانید.","warn"],"AMBIGUOUS_AD_MATCH":["More than one AD record matches the names.","Resolve identity before linking to AD.","نام‌های پیدا شده با بیش از یک رایانه در AD مطابقت دارند.","قبل از نسبت دادن دستگاه به یک رایانه در AD، نام و هویت واقعی آن را مشخص کنید.","warn"],"AD_UNAVAILABLE":["The AD catalog could not be queried.","Verify AD access; no membership conclusion is possible.","ابزار نتوانسته فهرست رایانه‌های AD را بخواند.","دسترسی به AD را بررسی کنید. در این وضعیت نمی‌توان درباره وجود یا عضویت دستگاه در دامین نتیجه قطعی گرفت.","warn"],"AD_LOOKUP_INCOMPLETE":["The AD catalog was incomplete and no match was found.","Complete the catalog query before claiming absence.","فهرست رایانه‌های AD ناقص بوده و نام دستگاه در اطلاعات موجود پیدا نشده است.","پیش از نتیجه‌گیری درباره نبود دستگاه در AD، بررسی فهرست رایانه‌ها را تکمیل کنید.","warn"],"AUDIT_RESULT_AVAILABLE":["An audit result matched a reported IP.","Read the original audit status; this is not a PASS.","IP دستگاه با آدرسی که از یک سرور ممیزی‌شده خوانده شده مطابقت دارد و نتیجه ممیزی آن موجود است.","نتیجه اصلی ممیزی را بخوانید؛ وجود گزارش به معنی سالم بودن سرور نیست.","good"],"AUDIT_INCOMPLETE":["An IP-matched audit reported an error.","Review and retry with authorized access.","برای این IP نتیجه ممیزی وجود دارد، اما بررسی با خطا همراه بوده است.","خطای گزارش را بررسی و در صورت نیاز با دسترسی مجاز ممیزی را تکرار کنید.","warn"],"NOT_AUDITED":["No IP-matched audit result exists.","Audit manually if in scope and authorized.","برای این IP نتیجه ممیزی امنیتی پیدا نشده است.","اگر دستگاه در محدوده مسئولیت شماست و مجوز دسترسی دارید، آن را جداگانه ممیزی کنید.","warn"],"AUDIT_NAME_MATCH_ONLY":["Only a name matches an audit target.","Confirm the identity before applying the other audit result.","نام دستگاه با یکی از مقصدهای ممیزی مطابقت دارد، اما ارتباط IP آن با نتیجه ممیزی تأیید نشده است.","پیش از استفاده از نتیجه ممیزی آن سرور، مطمئن شوید هر دو نام و IP به همان دستگاه تعلق دارند.","warn"],"AUDIT_ATTEMPT_FAILED_NAME_MATCH":["The observed name matches a failed remote audit target.","Review the failed audit and manually verify if authorized.","نام دستگاه با یکی از مقصدهایی مطابقت دارد که ممیزی از راه دور آن ناموفق بوده است.","علت خطای ممیزی را بررسی کنید و در صورت داشتن مجوز، دستگاه را محلی یا با روش مجاز دیگری بررسی کنید.","warn"],"IP_IDENTITY_REVIEW":["An audit IP matched but conflicting evidence exists.","Resolve the conflict before relying on the association.","IP با یک نتیجه ممیزی مطابقت دارد، اما اطلاعات نام یا MAC دستگاه با هم سازگار نیستند.","قبل از استناد به نتیجه ممیزی، مشخص کنید کدام اطلاعات به دستگاه فعلی تعلق دارند.","warn"],"RESPONDED":["A network response was observed.","A response is not proof of identity or security.","هنگام شناسایی، پاسخی از شبکه برای این IP دریافت شده است.","این پاسخ به معنی وجود نشانه ارتباط شبکه است؛ هویت دستگاه یا امن بودن آن را ثابت نمی‌کند.","good"],"OBSERVED_ONLY":["The address was observed without a current active response.","The device may be online or offline.","IP از فهرست تجهیزات، نتیجه ممیزی یا حافظه موقت شبکه پیدا شده، اما پاسخ فعال شبکه در این مرحله ثبت نشده است.","ممکن است دستگاه روشن یا خاموش باشد؛ در صورت نیاز وضعیت فعلی را جداگانه بررسی کنید.","neutral"],"HIGH":["The chosen name came from authenticated or local OS evidence without recorded conflict.","Verify again if the IP has been reassigned.","نام انتخاب‌شده از خود سیستم‌عامل یا ممیزی با دسترسی معتبر خوانده شده و اختلافی ثبت نشده است.","اگر IP دستگاه تغییر کرده یا دوباره واگذار شده، هویت آن را دوباره بررسی کنید.","good"],"MEDIUM":["The chosen name comes from name resolution or NetBIOS.","Confirm identity through an authorized management source if important.","نام دستگاه از روش‌هایی مانند DNS یا NetBIOS به دست آمده است.","اگر هویت دستگاه اهمیت دارد، نام را با یک منبع مدیریتی معتبر یا از روی خود دستگاه تأیید کنید.","warn"],"LOW":["The name is a candidate or conflicting evidence exists.","Resolve identity before relying on the name.","نام از اطلاعات غیرقطعی مانند فهرست تجهیزات یا DNS به دست آمده یا بین اطلاعات پیدا شده اختلاف وجود دارد.","نام و MAC را از منابع معتبرتر بررسی کنید و قبل از اقدام، هویت واقعی دستگاه را مشخص کنید.","warn"],"VERIFIED":["OS read from the audited host.","Check for identity changes.","سیستم‌عامل از خود سرور ممیزی‌شده خوانده شده است.","اگر هویت دستگاه یا IP تغییر کرده، دوباره بررسی کنید.","good"],"Windows":["Evidence points to Windows.","Review confidence; this is not a patch assessment.","اطلاعات موجود نشان می‌دهد دستگاه احتمالاً ویندوز است.","میزان اطمینان را بررسی کنید؛ این نتیجه وضعیت وصله‌ها را مشخص نمی‌کند.","neutral"],"Unknown":["OS could not be established or sources conflict.","Keep this device in manual review.","سیستم‌عامل مشخص نشده یا منابع اطلاعات با یکدیگر اختلاف دارند.","این دستگاه را از بررسی دستی حذف نکنید.","warn"],"NMAP_NOT_INSTALLED":["Nmap was not found.","Install Nmap/Npcap from official sources if authorized.","Nmap روی سیستم مدیریتی پیدا نشد.","در صورت نیاز و داشتن مجوز، Nmap و Npcap را از سایت رسمی نصب کنید.","warn"],"NO_MATCH":["No usable OS match returned.","Review other evidence; do not assume non-Windows.","Nmap نتوانست سیستم‌عامل را با اطمینان تشخیص دهد.","از منابع دیگر استفاده کنید؛ این نتیجه به معنی ویندوز نبودن دستگاه نیست.","warn"],"MATCH_CANDIDATES":["Nmap returned OS candidates.","Review OS confidence and candidates.","Nmap یک یا چند سیستم‌عامل احتمالی پیشنهاد کرده است.","میزان اطمینان و گزینه‌های پیشنهادی را بررسی کنید.","neutral"],"LIMIT_SKIPPED":["OS probe target cap reached.","Run smaller authorized scopes if needed.","سقف تعداد دستگاه‌های بررسی سیستم‌عامل پر شده است.","در صورت نیاز محدوده مجاز کوچک‌تری را بررسی کنید.","warn"],"NOT_RESPONDED":["No active discovery response; OS probe skipped.","Review cache/inventory evidence or verify locally.","دستگاه در مرحله شناسایی پاسخ فعال نداده و تشخیص تکمیلی اجرا نشده است.","اطلاعات موجود را بررسی کنید یا با دسترسی مجاز روی خود دستگاه بررسی انجام دهید.","neutral"],"IDENTITY_REVIEW":["Conflicting identity evidence; active OS probe skipped.","Resolve name/MAC conflict.","اطلاعات هویتی دستگاه با هم سازگار نیست و بررسی تکمیلی انجام نشده است.","ابتدا اختلاف نام یا MAC را بررسی کنید.","warn"],"NOT_REQUESTED":["Optional OS detection was not requested.","Enable DiscoveryOSDetection if needed.","گزینه تشخیص تکمیلی سیستم‌عامل فعال نشده است.","در صورت نیاز DiscoveryOSDetection را فعال کنید.","neutral"],"NOT_NEEDED":["Verified OS evidence already exists or no eligible target.","Review existing evidence.","اطلاعات معتبر سیستم‌عامل موجود است یا دستگاهی برای بررسی تکمیلی وجود ندارد.","اطلاعات موجود را بررسی کنید.","neutral"]};
+const discoveryFieldHelp={"Discovery_IPAddress":["IP address","Scoped IPv4 address with at least one observation.","Verify the address belongs to the expected device before connecting.","آدرس IPv4 دستگاهی است که دست‌کم از یک منبع شناسایی شده است.","پیش از اتصال، مطمئن شوید این آدرس متعلق به دستگاه موردنظر است."],"Discovery_HostName":["Host name","Best available short host name; it may be a DNS label, not a confirmed computer name.","Check name source, confidence and candidates.","معتبرترین نام کوتاهی است که ابزار پیدا کرده است. ممکن است نام ثبت‌شده در DNS باشد، نه نام واقعی رایانه.","منبع نام، میزان اطمینان و نام‌های احتمالی دیگر را بررسی کنید. اگر لازم است، نام واقعی را روی خود دستگاه تأیید کنید."],"Discovery_FQDN":["FQDN","Qualified name obtained from identity evidence; the AD-record FQDN is separate.","Review FQDNSource and ADComputerFQDN in details.","نام کامل دستگاه همراه با نام دامین یا پسوند DNS است که از منابع شناسایی به دست آمده؛ نام ثبت‌شده در AD جداگانه نگهداری می‌شود.","در جزئیات دستگاه، FQDNSource و ADComputerFQDN را مقایسه کنید."],"Discovery_NetBIOSName":["NetBIOS name","NetBIOS name when node-status discovery or imported inventory provides one.","Blank is normal where NetBIOS is disabled or filtered.","نام NetBIOS دستگاه است که در صورت پاسخ‌گویی به درخواست شناسایی یا وجود در فایل اطلاعات تجهیزات ثبت می‌شود.","خالی بودن این ستون در سیستم‌های Linux یا شبکه‌هایی که NetBIOS غیرفعال یا مسدود است طبیعی است."],"Discovery_MACAddress":["MAC address","MAC addresses from neighbor cache, Nmap, DHCP or imported evidence.","Multiple values can indicate stale leases, proxy ARP or address reuse.","آدرس‌های MAC که از جدول همسایگی شبکه، Nmap، DHCP یا فایل اطلاعات تجهیزات به دست آمده‌اند.","اگر چند MAC ثبت شده، احتمال اطلاعات قدیمی، Proxy ARP یا استفاده مجدد از IP را بررسی کنید. در شبکه‌های Routed ممکن است MAC مقصد در دسترس نباشد."],"Discovery_ADMatchStatus":["AD match","Name correlation with the queried AD domain, not authenticated membership.","Review the name evidence and AD catalog coverage.","نتیجه مقایسه نام‌های پیدا شده با رایانه‌های ثبت‌شده در AD است؛ این بررسی عضویت واقعی دستگاه در دامین را ثابت نمی‌کند.","منبع نام و وضعیت خواندن اطلاعات AD را بررسی کنید. اگر عضویت دامین مهم است، آن را روی خود دستگاه تأیید کنید."],"Discovery_AuditStatus":["Audit coverage","Whether discovery links to an existing security audit result by IP or by name only.","Manually audit devices without a reliable result using authorized access.","مشخص می‌کند برای این دستگاه نتیجه ممیزی امنیتی وجود دارد یا فقط نام آن با یکی از مقصدهای ممیزی مطابقت دارد.","اگر نتیجه قابل اتکایی برای دستگاه ندارید، با دسترسی مجاز آن را جداگانه بررسی کنید."],"Discovery_OnlineStatus":["Network observation","A probe response or observation from another source.","Do not infer that an unlisted address is offline.","مشخص می‌کند آیا دستگاه به درخواست شبکه پاسخ داده یا فقط نشانی آن در منبع دیگری مانند DHCP یا ARP پیدا شده است.","پاسخ ندادن به درخواست شبکه یا نبودن در این فهرست را به معنی خاموش بودن دستگاه ندانید."],"Discovery_HostNameSource":["Name source","Source used for the chosen short host name.","Prefer authenticated observations; DNS and inventory are candidates.","منبعی که نام اصلی دستگاه از آن انتخاب شده است.","نام خوانده‌شده از خود دستگاه معتبرتر است. نام‌های DNS و فهرست‌های مدیریتی ممکن است قدیمی باشند."],"Discovery_HostNameConfidence":["Name confidence","Qualitative evidence ranking, not a statistical probability.","Verify medium/low confidence and conflicts.","میزان اطمینان ابزار به نام پیدا شده، بر اساس اعتبار منبع اطلاعات است؛ درصد احتمال نیست.","نام‌هایی با اطمینان متوسط یا پایین و موارد دارای اختلاف را پیش از استفاده به‌عنوان هویت دستگاه بررسی کنید."],"Discovery_IdentityConflict":["Identity conflict","Different short-name candidates or multiple MACs were observed.","Check for stale inventory, proxy ARP or IP reuse.","برای این IP بیش از یک نام کوتاه متفاوت یا چند MAC ثبت شده است.","بررسی کنید آیا اطلاعات قدیمی، Proxy ARP، واگذاری مجدد IP یا وجود چند دستگاه باعث اختلاف شده است."],"Discovery_DiscoverySources":["Discovery sources","All discovery sources contributing to this IP record.","Review source evidence; none alone proves domain membership.","تمام روش‌ها و منابعی است که در شناسایی این IP نقش داشته‌اند.","منابع و جزئیات نام‌های احتمالی را بررسی کنید. هیچ‌یک از این روش‌ها به‌تنهایی عضویت دستگاه در دامین را ثابت نمی‌کند."],"Discovery_OSFamily":["OS family","Best available OS family; Unknown includes conflicts.","Use Unknown filter to review potentially missed Windows systems.","خانواده سیستم‌عامل بر اساس اطلاعات موجود مشخص شده است. اگر اطلاعات کافی نباشد یا منابع با هم اختلاف داشته باشند، Unknown نمایش داده می‌شود.","دستگاه‌های Unknown را هم بررسی کنید؛ ممکن است بعضی از آن‌ها ویندوز باشند."],"Discovery_OperatingSystem":["Operating system","OS name from audit, AD, imported records or Nmap.","Check OS confidence and detection source before relying on the version.","نام سیستم‌عامل از ممیزی، AD، فایل موجودی یا Nmap به دست آمده است.","قبل از استناد به نسخه سیستم‌عامل، منبع اطلاعات و میزان اطمینان را بررسی کنید."],"Discovery_OSConfidence":["OS confidence","Qualitative confidence in OS classification, not probability.","Verify estimates on the actual device when necessary.","میزان اطمینان ابزار به تشخیص سیستم‌عامل است، نه درصد احتمال.","در صورت نیاز، سیستم‌عامل را با دسترسی مجاز روی خود دستگاه تأیید کنید."],"Discovery_OSDetectionStatus":["OS probe","Outcome of optional Nmap OS fingerprinting.","Review missing Nmap, privileges, time limits and unknown results.","نتیجه تلاش اختیاری Nmap برای تشخیص سیستم‌عامل است.","اگر تشخیص موفق نبوده، نصب Nmap و Npcap، دسترسی و محدودیت زمان را بررسی کنید."],"Extended_Target":["Target","Server audited by the original authorized audit.","Verify the server identity.","نام سروری که ممیزی روی آن انجام شده است.","مطمئن شوید نتیجه به سرور موردنظر تعلق دارد."],"Extended_CVE":["CVE","Identifier read from the selected CVRF document.","Review the official MSRC advisory for applicability.","شناسه آسیب‌پذیری که از سند MSRC خوانده شده است.","برای بررسی شرایط دقیق آسیب‌پذیری، هشدار رسمی مربوط به همین شناسه را بخوانید."],"Extended_Title":["Advisory title","Title published in the selected document.","Check the product and affected conditions.","عنوان هشدار امنیتی در سند انتخاب‌شده.","محصول و شرایط آسیب‌پذیری را در هشدار رسمی بررسی کنید."],"Extended_Severity":["Severity","Severity tied to the product ID if published.","Unknown is not a low severity rating.","شدت آسیب‌پذیری برای محصول مربوط، در صورت انتشار در سند.","Unknown به معنی پایین بودن خطر نیست؛ هشدار رسمی را بررسی کنید."],"Extended_Product":["Product","Product or runtime evidence matched to a vendor advisory.","Confirm product, architecture and servicing branch.","محصولی که با اطلاعات سرور و هشدار سازنده تطبیق داده شده است.","نسخه محصول، معماری و نوع به‌روزرسانی را تأیید کنید."],"Extended_InstalledVersion":["Installed version","Observed OS build, Framework family or shared runtime version.","An installed version is not a loaded module or running application proof.","شماره Build ویندوز، نسخه Framework یا نسخه Runtime موجود روی دیسک.","وجود فایل یا Runtime روی دیسک، استفاده برنامه از همان نسخه را ثابت نمی‌کند."],"Extended_KB":["Vendor KB","Vendor fix KB for the exact CVRF product ID; may be blank.","Verify applicable package and supersedence.","شماره KB اصلاحیه‌ای که سازنده برای همین محصول اعلام کرده است.","بسته مناسب و جایگزین‌های تجمعی آن را بررسی کنید."],"Extended_FixedBuild":["Vendor fixed version","Exact FixedBuild text from the advisory; may be compound or an SDK version.","Do not compare mismatched product versions.","نسخه اصلاح‌شده اعلام‌شده در سند؛ ممکن است شامل چند نسخه فایل یا نسخه SDK باشد.","نسخه SDK را با Runtime یا نسخه فایل Framework را با Build ویندوز مقایسه نکنید."],"Extended_Status":["Assessment status","Evidence for one vendor fix or one installed component, not a whole-server security result.","Read the specific status, evidence and source coverage.","نتیجه بررسی یک اصلاحیه یا یک جزء نصب‌شده است؛ نه نتیجه قطعی امنیت کل سرور.","معنی وضعیت، شواهد و کامل بودن اطلاعات منبع را بررسی کنید."],"Extended_Evidence":["Evidence","Reason for the recorded assessment status.","Verify incomplete or conflicting evidence.","دلیل ثبت نتیجه ارزیابی را نشان می‌دهد.","اگر اطلاعات ناقص یا متناقض است، شواهد دقیق‌تری پیدا کنید."],"Extended_Version":["Version","Observed component version.","Check the corresponding supported channel.","نسخه جزء نصب‌شده که از فایل یا رجیستری به دست آمده است.","آن را با نسخه‌های پشتیبانی‌شده محصول مقایسه کنید."],"Extended_Architecture":["Architecture","Observed or inferred installation root architecture.","Check x86, x64 and ARM64 installations separately.","معماری ثبت‌شده برای مسیر نصب Runtime است.","نسخه‌های ۳۲ بیتی، ۶۴ بیتی و ARM64 را جداگانه بررسی کنید."],"Extended_LatestRuntime":["Latest recorded runtime","Latest runtime in the supplied release index, not a guarantee of application safety.","Refresh metadata and plan applicable updates.","آخرین نسخه Runtime که در فهرست انتشار مایکروسافت ثبت شده است.","از به‌روز بودن فهرست اطمینان پیدا کنید و نصب نسخه مناسب را برنامه‌ریزی کنید."],"Extended_EndOfSupport":["End of support","End-of-support date in the selected release index.","Migrate unsupported channels after testing.","تاریخ پایان پشتیبانی نسخه اصلی Runtime طبق فهرست مایکروسافت.","برای نسخه‌های خارج از پشتیبانی، مهاجرت به نسخه پشتیبانی‌شده را پس از آزمایش برنامه‌ریزی کنید."],"Extended_Kind":["Component type","Registry hosting bundle or ANCM module file.","Review both runtime and IIS module inventory.","نوع جزء شناسایی‌شده؛ بسته Hosting یا فایل ماژول ANCM.","هم نسخه Runtime و هم ماژول IIS را بررسی کنید."],"Extended_Name":["Component name","Observed installed component name.","Verify its version and applicability.","نام جزء نصب‌شده روی سرور.","نسخه و کاربرد آن را بررسی کنید."],"Extended_Path":["Path","Observed local installation path.","Review correct architecture and custom deployment paths.","مسیر نصب یا فایل شناسایی‌شده روی سرور.","معماری و مسیرهای نصب سفارشی را نیز در نظر بگیرید."]};
+const discoveryStatusHelp={"AD_FQDN_MATCH":["An observed name matches a qualified AD name.","Verify the actual device separately.","یک نام پیدا شده با نام کامل یکی از رایانه‌های AD مطابقت دارد.","هویت واقعی و عضویت در دامین را روی خود دستگاه جداگانه تأیید کنید.","neutral"],"AD_SHORT_NAME_MATCH":["Only a short name matches an AD object.","Verify FQDN and identity.","فقط نام کوتاه با یک رایانه ثبت‌شده در AD مطابقت دارد.","نام کامل و هویت دستگاه را تأیید کنید؛ ممکن است دستگاه دیگری با همین نام وجود داشته باشد.","warn"],"NO_AD_MATCH":["No observed name matched the queried AD catalog.","Review other domains or stale DNS and audit manually if authorized.","هیچ‌یک از نام‌های پیدا شده در فهرست AD بررسی‌شده پیدا نشد.","ممکن است دستگاه عضو دامین دیگری باشد یا نام آن درست ثبت نشده باشد. در صورت داشتن مجوز، دستگاه را جداگانه بررسی کنید.","warn"],"NAME_UNKNOWN":["No usable host name was obtained.","Use authorized inventory, local access or DNS/DHCP evidence.","ابزار نتوانسته نام قابل استفاده‌ای برای این IP پیدا کند.","فهرست تجهیزات، DHCP یا DNS را بررسی کنید یا نام دستگاه را با دسترسی مجاز از روی خود آن بخوانید.","warn"],"AMBIGUOUS_AD_MATCH":["More than one AD record matches the names.","Resolve identity before linking to AD.","نام‌های پیدا شده با بیش از یک رایانه در AD مطابقت دارند.","قبل از نسبت دادن دستگاه به یک رایانه در AD، نام و هویت واقعی آن را مشخص کنید.","warn"],"AD_UNAVAILABLE":["The AD catalog could not be queried.","Verify AD access; no membership conclusion is possible.","ابزار نتوانسته فهرست رایانه‌های AD را بخواند.","دسترسی به AD را بررسی کنید. در این وضعیت نمی‌توان درباره وجود یا عضویت دستگاه در دامین نتیجه قطعی گرفت.","warn"],"AD_LOOKUP_INCOMPLETE":["The AD catalog was incomplete and no match was found.","Complete the catalog query before claiming absence.","فهرست رایانه‌های AD ناقص بوده و نام دستگاه در اطلاعات موجود پیدا نشده است.","پیش از نتیجه‌گیری درباره نبود دستگاه در AD، بررسی فهرست رایانه‌ها را تکمیل کنید.","warn"],"AUDIT_RESULT_AVAILABLE":["An audit result matched a reported IP.","Read the original audit status; this is not a PASS.","IP دستگاه با آدرسی که از یک سرور ممیزی‌شده خوانده شده مطابقت دارد و نتیجه ممیزی آن موجود است.","نتیجه اصلی ممیزی را بخوانید؛ وجود گزارش به معنی سالم بودن سرور نیست.","good"],"AUDIT_INCOMPLETE":["An IP-matched audit reported an error.","Review and retry with authorized access.","برای این IP نتیجه ممیزی وجود دارد، اما بررسی با خطا همراه بوده است.","خطای گزارش را بررسی و در صورت نیاز با دسترسی مجاز ممیزی را تکرار کنید.","warn"],"NOT_AUDITED":["No IP-matched audit result exists.","Audit manually if in scope and authorized.","برای این IP نتیجه ممیزی امنیتی پیدا نشده است.","اگر دستگاه در محدوده مسئولیت شماست و مجوز دسترسی دارید، آن را جداگانه ممیزی کنید.","warn"],"AUDIT_NAME_MATCH_ONLY":["Only a name matches an audit target.","Confirm the identity before applying the other audit result.","نام دستگاه با یکی از مقصدهای ممیزی مطابقت دارد، اما ارتباط IP آن با نتیجه ممیزی تأیید نشده است.","پیش از استفاده از نتیجه ممیزی آن سرور، مطمئن شوید هر دو نام و IP به همان دستگاه تعلق دارند.","warn"],"AUDIT_ATTEMPT_FAILED_NAME_MATCH":["The observed name matches a failed remote audit target.","Review the failed audit and manually verify if authorized.","نام دستگاه با یکی از مقصدهایی مطابقت دارد که ممیزی از راه دور آن ناموفق بوده است.","علت خطای ممیزی را بررسی کنید و در صورت داشتن مجوز، دستگاه را محلی یا با روش مجاز دیگری بررسی کنید.","warn"],"IP_IDENTITY_REVIEW":["An audit IP matched but conflicting evidence exists.","Resolve the conflict before relying on the association.","IP با یک نتیجه ممیزی مطابقت دارد، اما اطلاعات نام یا MAC دستگاه با هم سازگار نیستند.","قبل از استناد به نتیجه ممیزی، مشخص کنید کدام اطلاعات به دستگاه فعلی تعلق دارند.","warn"],"RESPONDED":["A network response was observed.","A response is not proof of identity or security.","هنگام شناسایی، پاسخی از شبکه برای این IP دریافت شده است.","این پاسخ به معنی وجود نشانه ارتباط شبکه است؛ هویت دستگاه یا امن بودن آن را ثابت نمی‌کند.","good"],"OBSERVED_ONLY":["The address was observed without a current active response.","The device may be online or offline.","IP از فهرست تجهیزات، نتیجه ممیزی یا حافظه موقت شبکه پیدا شده، اما پاسخ فعال شبکه در این مرحله ثبت نشده است.","ممکن است دستگاه روشن یا خاموش باشد؛ در صورت نیاز وضعیت فعلی را جداگانه بررسی کنید.","neutral"],"HIGH":["The chosen name came from authenticated or local OS evidence without recorded conflict.","Verify again if the IP has been reassigned.","نام انتخاب‌شده از خود سیستم‌عامل یا ممیزی با دسترسی معتبر خوانده شده و اختلافی ثبت نشده است.","اگر IP دستگاه تغییر کرده یا دوباره واگذار شده، هویت آن را دوباره بررسی کنید.","good"],"MEDIUM":["The chosen name comes from name resolution or NetBIOS.","Confirm identity through an authorized management source if important.","نام دستگاه از روش‌هایی مانند DNS یا NetBIOS به دست آمده است.","اگر هویت دستگاه اهمیت دارد، نام را با یک منبع مدیریتی معتبر یا از روی خود دستگاه تأیید کنید.","warn"],"LOW":["The name is a candidate or conflicting evidence exists.","Resolve identity before relying on the name.","نام از اطلاعات غیرقطعی مانند فهرست تجهیزات یا DNS به دست آمده یا بین اطلاعات پیدا شده اختلاف وجود دارد.","نام و MAC را از منابع معتبرتر بررسی کنید و قبل از اقدام، هویت واقعی دستگاه را مشخص کنید.","warn"],"VERIFIED":["OS read from the audited host.","Check for identity changes.","سیستم‌عامل از خود سرور ممیزی‌شده خوانده شده است.","اگر هویت دستگاه یا IP تغییر کرده، دوباره بررسی کنید.","good"],"Windows":["Evidence points to Windows.","Review confidence; this is not a patch assessment.","اطلاعات موجود نشان می‌دهد دستگاه احتمالاً ویندوز است.","میزان اطمینان را بررسی کنید؛ این نتیجه وضعیت وصله‌ها را مشخص نمی‌کند.","neutral"],"Unknown":["OS could not be established or sources conflict.","Keep this device in manual review.","سیستم‌عامل مشخص نشده یا منابع اطلاعات با یکدیگر اختلاف دارند.","این دستگاه را از بررسی دستی حذف نکنید.","warn"],"NMAP_NOT_INSTALLED":["Nmap was not found.","Install Nmap/Npcap from official sources if authorized.","Nmap روی سیستم مدیریتی پیدا نشد.","در صورت نیاز و داشتن مجوز، Nmap و Npcap را از سایت رسمی نصب کنید.","warn"],"NO_MATCH":["No usable OS match returned.","Review other evidence; do not assume non-Windows.","Nmap نتوانست سیستم‌عامل را با اطمینان تشخیص دهد.","از منابع دیگر استفاده کنید؛ این نتیجه به معنی ویندوز نبودن دستگاه نیست.","warn"],"MATCH_CANDIDATES":["Nmap returned OS candidates.","Review OS confidence and candidates.","Nmap یک یا چند سیستم‌عامل احتمالی پیشنهاد کرده است.","میزان اطمینان و گزینه‌های پیشنهادی را بررسی کنید.","neutral"],"LIMIT_SKIPPED":["OS probe target cap reached.","Run smaller authorized scopes if needed.","سقف تعداد دستگاه‌های بررسی سیستم‌عامل پر شده است.","در صورت نیاز محدوده مجاز کوچک‌تری را بررسی کنید.","warn"],"NOT_RESPONDED":["No active discovery response; OS probe skipped.","Review cache/inventory evidence or verify locally.","دستگاه در مرحله شناسایی پاسخ فعال نداده و تشخیص تکمیلی اجرا نشده است.","اطلاعات موجود را بررسی کنید یا با دسترسی مجاز روی خود دستگاه بررسی انجام دهید.","neutral"],"IDENTITY_REVIEW":["Conflicting identity evidence; active OS probe skipped.","Resolve name/MAC conflict.","اطلاعات هویتی دستگاه با هم سازگار نیست و بررسی تکمیلی انجام نشده است.","ابتدا اختلاف نام یا MAC را بررسی کنید.","warn"],"NOT_REQUESTED":["Optional OS detection was not requested.","Enable DiscoveryOSDetection if needed.","گزینه تشخیص تکمیلی سیستم‌عامل فعال نشده است.","در صورت نیاز DiscoveryOSDetection را فعال کنید.","neutral"],"NOT_NEEDED":["Verified OS evidence already exists or no eligible target.","Review existing evidence.","اطلاعات معتبر سیستم‌عامل موجود است یا دستگاهی برای بررسی تکمیلی وجود ندارد.","اطلاعات موجود را بررسی کنید.","neutral"],"KB_PRESENT":["Exact product-linked KB was found in QFE inventory.","Verify reboot/activation and other alternatives.","شماره KB مربوط به همین محصول در فهرست وصله‌های نصب‌شده پیدا شد.","راه‌اندازی مجدد لازم و سایر شواهد نصب را نیز بررسی کنید.","good"],"FIX_BUILD_MET":["Installed build meets this explicit same-branch vendor threshold.","Confirm servicing branch and patch activation.","شماره Build ویندوز به حد اعلام‌شده برای همین شاخه رسیده است.","شاخه به‌روزرسانی و تکمیل نصب وصله پس از Restart را بررسی کنید.","good"],"BELOW_FIXED_BUILD":["Observed build is below this vendor threshold.","Review other applicable fixes and install the approved update if required.","شماره Build ویندوز از نسخه اصلاح‌شده اعلام‌شده پایین‌تر است.","اصلاحیه‌های جایگزین و شاخه به‌روزرسانی را بررسی کنید و در صورت نیاز وصله مناسب را نصب کنید.","warn"],"UPDATE_OFFERED":["Configured WUA source offered the matching KB.","Review applicability and approved deployment.","منبع فعلی Windows Update همین KB را برای نصب پیشنهاد کرده است.","قابلیت اعمال وصله را تأیید و نصب آن را هماهنگ کنید.","warn"],"CONFLICTING_KB_EVIDENCE":["The same KB is both recorded as installed and offered.","Resolve evidence conflict before declaring fixed.","همان KB هم در فهرست نصب‌شده و هم در فهرست آپدیت‌های پیشنهادی دیده شده است.","قبل از اعلام رفع آسیب‌پذیری، علت اختلاف را بررسی کنید.","warn"],"PRODUCT_MAPPING_REVIEW":["No exact supported product mapping was established.","Check the catalog and actual affected product; not proof of absence.","ابزار نتوانسته محصول نصب‌شده را دقیقاً با یکی از محصولات این هشدار تطبیق دهد.","فهرست محصولات آسیب‌پذیر و نسخه واقعی سرور را بررسی کنید؛ این نتیجه به معنی عدم آسیب‌پذیری نیست.","warn"],"SERVICING_BRANCH_REVIEW":["Vendor and installed build families differ.","Check actual OS servicing branch.","شاخه Build اصلاحیه با Build ویندوز نصب‌شده مطابقت ندارد.","شاخه صحیح ویندوز و اصلاحیه مناسب را بررسی کنید.","warn"],"KB_OR_BRANCH_REVIEW":["No exact KB or comparable supported build evidence.","Check component version and servicing applicability.","اطلاعات نصب KB یا Build قابل مقایسه برای نتیجه قطعی کافی نیست.","نسخه جزء، بسته نصب‌شده و نوع به‌روزرسانی را جداگانه تأیید کنید.","warn"],"NO_VENDOR_FIX_REVIEW":["No product-linked vendor fix was present in the selected document.","Check official advisory and remediation guidance.","در سند انتخاب‌شده اصلاحیه‌ای برای همین محصول پیدا نشده است.","آخرین هشدار رسمی و راهنمای رفع مشکل را بررسی کنید.","warn"],"AUDIT_UNAVAILABLE":["The target audit did not complete.","Retry authorized local or remote audit.","ممیزی سرور با موفقیت کامل نشده است.","علت خطا را بررسی و ممیزی را با دسترسی مجاز تکرار کنید.","warn"],"RUNTIME_APPLICABILITY_REVIEW":["Runtime channel matches, but the exact component/platform or fix version is not confirmed.","Check the actual affected package and official advisory.","نسخه اصلی Runtime با هشدار مرتبط است، اما نوع دقیق جزء، سیستم‌عامل یا نسخه اصلاح‌شده قابل تأیید نیست.","بسته و نسخه آسیب‌پذیر را در هشدار رسمی بررسی کنید.","warn"],"BELOW_RUNTIME_FIX":["Installed shared runtime is below an explicitly corroborated fix version.","Plan applicable runtime update and app restart/testing.","نسخه Runtime موجود روی دیسک از نسخه اصلاح‌شده تأییدشده پایین‌تر است.","به‌روزرسانی Runtime و آزمایش برنامه را هماهنگ کنید؛ نسخه در حال اجرا را هم بررسی کنید.","warn"],"RUNTIME_FIX_VERSION_MET":["Installed shared runtime meets a corroborated fixed version.","Verify actual loaded runtime and app-specific exposure.","نسخه Runtime نصب‌شده به نسخه اصلاح‌شده اعلام‌شده رسیده است.","مطمئن شوید برنامه واقعاً از همین نسخه استفاده می‌کند و سایر شرایط هشدار را بررسی کنید.","good"],"OUT_OF_SUPPORT":["Runtime channel is beyond published support.","Plan migration to a supported channel.","دوره پشتیبانی این نسخه اصلی Runtime پایان یافته است.","مهاجرت به نسخه تحت پشتیبانی را با آزمایش سازگاری برنامه برنامه‌ریزی کنید.","warn"],"UPDATE_AVAILABLE":["An installed runtime is older than the latest recorded channel patch.","Review side-by-side versions and update applicable applications.","نسخه Runtime نصب‌شده از آخرین نسخه ثبت‌شده همان شاخه قدیمی‌تر است.","بررسی کنید کدام برنامه از این نسخه استفاده می‌کند و نسخه مناسب را نصب کنید.","warn"],"LATEST_RECORDED_OR_NEWER":["Installed version is at least the recorded latest runtime.","Confirm metadata freshness and loaded version; not a CVE PASS.","نسخه موجود با آخرین نسخه ثبت‌شده برابر یا جدیدتر است.","از تازگی فهرست و نسخه مورد استفاده برنامه مطمئن شوید؛ این نتیجه به معنی رفع همه آسیب‌پذیری‌ها نیست.","good"],"RELEASE_DATA_UNAVAILABLE":["No usable release index was loaded.","Supply official metadata online or offline.","فهرست انتشار نسخه‌های Runtime در دسترس نیست.","فهرست رسمی مایکروسافت را به‌صورت آنلاین یا فایل آفلاین در اختیار ابزار قرار دهید.","warn"],"RELEASE_VERSION_REVIEW":["The recorded release version cannot be compared safely.","Verify product and official metadata.","نسخه ثبت‌شده در فهرست به شکل قابل مقایسه نیست.","نسخه محصول و اطلاعات رسمی انتشار را بررسی کنید.","warn"],"CHANNEL_NOT_LISTED":["Installed channel is missing or ambiguous in the selected index.","Review official support information.","شاخه نسخه نصب‌شده در فهرست انتخاب‌شده پیدا نشده یا اطلاعات آن مبهم است.","وضعیت پشتیبانی را در مستند رسمی مایکروسافت بررسی کنید.","warn"],"PRERELEASE_OR_VERSION_REVIEW":["Prerelease or nonstandard version; stable comparison not asserted.","Check its support and advisory conditions separately.","نسخه پیش‌انتشار یا دارای قالب غیرمعمول است و با نسخه پایدار مقایسه نشده است.","شرایط پشتیبانی و هشدارهای مربوط به همان نسخه را جداگانه بررسی کنید.","warn"],"INVENTORY_ONLY":["Component was observed; no component-specific security conclusion.","Review vendor release guidance and actual application usage.","وجود جزء ثبت شده، اما نتیجه امنیتی اختصاصی برای آن اعلام نشده است.","راهنمای انتشار سازنده و نحوه استفاده برنامه از این جزء را بررسی کنید.","neutral"]};
 const info=k=>fields[k]||(discoveryFieldHelp[k]?discoveryFieldHelp[k].slice(0,3):[k,"Additional audit evidence.","Review the corresponding evidence and documentation."]);
 function stateInfo(k,v){
  if(k==="Discovery_OSConfidence"&&["HIGH","MEDIUM","LOW"].includes(v))return ["OS classification confidence: "+v+".","Review source and candidates; verify locally if needed.",v==="HIGH"?"good":"warn"];
- if(k.startsWith("Discovery_")&&Object.prototype.hasOwnProperty.call(discoveryStatusHelp,String(v))){const d=discoveryStatusHelp[String(v)];return [d[0],d[1],d[4]]}
+ if((k.startsWith("Discovery_")||k.startsWith("Extended_"))&&Object.prototype.hasOwnProperty.call(discoveryStatusHelp,String(v))){const d=discoveryStatusHelp[String(v)];return [d[0],d[1],d[4]]}
  if(k==="Discovery_IdentityConflict"&&v!==null&&v!==undefined)return String(v).toLowerCase()==="true"?["Conflicting identity evidence exists.","Verify the name and MAC candidates.","warn"]:["No conflicting evidence was recorded.","This does not independently confirm identity.","neutral"];
  if(v===null||v===undefined||v==="")return ["No value was collected or this field is not applicable.","Check the associated status and Notes. Blank never means False or zero.","neutral"];
  if(booleanFields.has(k)){const yes=String(v).toLowerCase()==="true";return yes?["The indicator is positive or needs review.","Read the independent reboot evidence; approve maintenance if needed.","warn"]:["This specific indicator is negative.","Review other indicators and coverage before drawing conclusions.","good"]}
@@ -2120,7 +2430,7 @@ function stateInfo(k,v){
 let sortKey="Target",ascending=true,selectedRows=[],helpLanguage="en",activeHelp=null;
 function stateInfoFa(k,v){
  if(k==="Discovery_OSConfidence"&&["HIGH","MEDIUM","LOW"].includes(v))return ["میزان اطمینان به تشخیص سیستم‌عامل: "+({HIGH:"بالا",MEDIUM:"متوسط",LOW:"پایین"}[v])+".","منبع تشخیص و گزینه‌های احتمالی را بررسی کنید؛ در صورت نیاز سیستم‌عامل را روی خود دستگاه تأیید کنید."];
- if(k.startsWith("Discovery_")&&Object.prototype.hasOwnProperty.call(discoveryStatusHelp,String(v))){const d=discoveryStatusHelp[String(v)];return [d[2],d[3]]}
+ if((k.startsWith("Discovery_")||k.startsWith("Extended_"))&&Object.prototype.hasOwnProperty.call(discoveryStatusHelp,String(v))){const d=discoveryStatusHelp[String(v)];return [d[2],d[3]]}
  if(k==="Discovery_IdentityConflict"&&v!==null&&v!==undefined)return String(v).toLowerCase()==="true"?["بین اطلاعات هویتی دستگاه اختلاف وجود دارد.","نام‌ها و آدرس‌های MAC پیدا شده را بررسی کنید."]:["اختلافی در اطلاعات جمع‌آوری‌شده ثبت نشده است.","این نتیجه به‌تنهایی هویت دستگاه را تأیید نمی‌کند."];
  if(v===null||v===undefined||v==="")return ["اطلاعات این مورد در دسترس نیست یا این بررسی برای سرور کاربرد ندارد.","وضعیت مرتبط و ستون Notes را بررسی کنید. مقدار خالی به معنی False یا صفر نیست."];
  if(booleanFields.has(k))return String(v).toLowerCase()==="true"?["این بررسی نشانه‌ای از نیاز به Restart یا بررسی بیشتر پیدا کرده است.","علت را در RebootEvidence ببینید و فقط در صورت تأیید نیاز، راه‌اندازی مجدد را هماهنگ کنید."]:["این بررسی نشانه‌ای از نیاز به Restart پیدا نکرده است.","قبل از نتیجه‌گیری، سایر بررسی‌ها و میزان کامل بودن اطلاعات را مرور کنید."];
@@ -2140,7 +2450,7 @@ function stateInfoFa(k,v){
 function paintHelp(){
  if(!activeHelp)return;
  const {k,v,hasValue}=activeHelp,m=info(k),fa=helpLanguage==="fa",translated=fieldsFa[k]||(discoveryFieldHelp[k]?discoveryFieldHelp[k].slice(3,5):["اطلاعات تکمیلی درباره سرور.","جزئیات این مورد را در گزارش بررسی کنید."]);
- byId("helpTitle").textContent=m[0]+" ("+k.replace(/^Discovery_/,"")+")";
+ byId("helpTitle").textContent=m[0]+" ("+k.replace(/^(Discovery|Extended)_/,"")+")";
  byId("helpDescription").textContent=fa?translated[0]:m[1];byId("helpAction").textContent=fa?translated[1]:m[2];
  byId("helpStateBlock").hidden=!hasValue;
  if(hasValue){const h=fa?stateInfoFa(k,v):stateInfo(k,v);byId("helpValue").textContent=v===null||v===undefined||v===""?"Not available":String(v);byId("helpMeaning").textContent=h[0];byId("helpNext").textContent=h[1]}
@@ -2191,19 +2501,32 @@ function initDiscovery(){
  }
  filter.onchange=draw;osFilter.onchange=draw;query.oninput=draw;byId("downloadDiscovery").onclick=()=>download("NetworkDiscovery.json",bytesFromBase64("network-data"));draw();
 }
+function initExtended(){
+ const m=extendedData.Metadata;
+ byId("extendedMeta").textContent=m.Status+" | "+m.AdvisoryCount+" selected CVEs | "+m.ProductRuleCount+" product/fix entries";
+ byId("extendedSources").textContent=JSON.stringify(m,null,2);
+ byId("downloadExtended").onclick=()=>download("ExtendedAssessment.json",bytesFromBase64("extended-data"));
+ const configs=[["cve",extendedData.Assessments,["Target","CVE","Title","Severity","Product","InstalledVersion","KB","FixedBuild","Status","Evidence"]],["runtime",extendedData.Runtimes,["Target","Product","Version","Architecture","LatestRuntime","EndOfSupport","Status"]],["hosting",extendedData.Hosting,["Target","Kind","Name","Version","Path","Status"]]];
+ for(const [id,items,cols] of configs){
+  const list=Array.isArray(items)?items:[],head=byId(id+"Head"),body=byId(id+"Body"),query=byId(id+"Query");
+  const tr=el("tr");for(const c of cols){const th=el("th",c);th.append(helpButton("Extended_"+c,null,false));tr.append(th)}head.append(tr);
+  function draw(){const q=query.value.toLowerCase();body.replaceChildren();let matches=list.filter(r=>!q||Object.values(r).some(v=>String(v??"").toLowerCase().includes(q)));const frag=document.createDocumentFragment();for(const r of matches.slice(0,2000)){const row=el("tr");for(const c of cols){const td=el("td",String(r[c]??"—"));if(c==="Status"){const h=stateInfo("Extended_Status",r[c]);td.replaceChildren(el("span",String(r[c]??"—"),"state "+h[2]),helpButton("Extended_Status",r[c],true))}row.append(td)}frag.append(row)}body.append(frag);byId(id+"Count").textContent=Math.min(matches.length,2000)+" of "+matches.length+" matching rows (full data in JSON/CSV)";}
+  query.oninput=draw;draw();
+ }
+}
 function init(){
  const status=byId("status"),metrics=byId("metrics");const counts=new Map();for(const r of rows){const key=r.Overall||"UNKNOWN";counts.set(key,(counts.get(key)||0)+1)}
  const total=el("button",undefined,"metric");total.dataset.filter="";total.append(el("strong",String(rows.length)),el("span","All targets"));total.onclick=()=>{status.value="";render()};metrics.append(total);
  for(const [key,n] of [...counts].sort((a,b)=>a[0].localeCompare(b[0]))){const option=el("option",key);option.value=key;status.append(option);const b=el("button",undefined,"metric");b.dataset.filter=key;b.append(el("strong",String(n)),el("span",key));b.title=stateInfo("Overall",key)[0];b.onclick=()=>{status.value=key;render()};metrics.append(b)}
  byId("query").addEventListener("input",render);status.addEventListener("change",render);byId("resetCols").onclick=()=>setVisible(defaults);byId("allCols").onclick=()=>setVisible(order);byId("downloadFull").onclick=()=>download("Details.json",bytesFromBase64("full-data"));byId("downloadFiltered").onclick=()=>download("Servers-filtered.json",JSON.stringify(selectedRows,null,2));byId("closeHelp").onclick=()=>{const d=byId("helpDialog");if(typeof d.close==="function")d.close();else d.removeAttribute("open")};
  byId("helpLang").onclick=toggleHelpLanguage;byId("helpLangTop").onclick=toggleHelpLanguage;
- renderColumns();render();initDiscovery();
+ renderColumns();render();initDiscovery();initExtended();
 }
 init();
 </script>
 '@
 $body=@"
-<div class="top"><div><h1>IIS Security Auditor v2.6</h1><p class="meta">Baseline: 2026-12-16 &nbsp; | &nbsp; Report: $runTime &nbsp; | &nbsp; Controller time zone: $controllerZone</p><p class="meta">Displayed target timestamps use each server's local Windows time (YYYY-MM-DD HH:mm).</p></div><div class="toolbar"><button id="helpLangTop" type="button" aria-pressed="false">Help: فارسی</button><button id="downloadFull" class="primary" type="button">Download full JSON</button><button id="downloadFiltered" type="button">Download filtered JSON</button></div></div>
+<div class="top"><div><h1>IIS Security Auditor v2.7-preview</h1><p class="meta">Baseline: 2026-12-16 &nbsp; | &nbsp; Report: $runTime &nbsp; | &nbsp; Controller time zone: $controllerZone</p><p class="meta">Displayed target timestamps use each server's local Windows time (YYYY-MM-DD HH:mm).</p></div><div class="toolbar"><button id="helpLangTop" type="button" aria-pressed="false">Help: فارسی</button><button id="downloadFull" class="primary" type="button">Download full JSON</button><button id="downloadFiltered" type="button">Download filtered JSON</button></div></div>
 <div class="cards" id="metrics"></div>
 <section class="panel"><h2>Server audit results</h2>
 <div class="toolbar"><input id="query" class="search" aria-label="Search all fields" placeholder="Search all fields, servers, CVEs, notes"><select id="status" aria-label="Filter by overall status"><option value="">All statuses</option></select></div>
@@ -2212,6 +2535,7 @@ $body=@"
 <div id="servers"><table aria-label="Server audit results"><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
 <noscript><p>JavaScript is required for this offline dashboard. Open Servers.csv or Details.json for the same data.</p></noscript>
 </section>
+<section class="panel"><div class="top"><div><h2>MSRC and modern .NET — preview assessment</h2><p id="extendedMeta" class="meta"></p></div><button id="downloadExtended" type="button">Download extended JSON</button></div><p>Separate from the legacy three-CVE baseline. KB/build evidence does not establish activation or absence of compromise. Product mapping review and unknown are not PASS.</p><p dir="rtl" lang="fa">این بخش تکمیلی است و نتیجه سه آسیب‌پذیری قبلی را تغییر نمی‌دهد. اگر محصول یا شاخه به‌روزرسانی دقیقاً قابل تطبیق نباشد، ابزار نتیجه قطعی اعلام نمی‌کند. نصب وصله به معنی رفع آثار نفوذ قبلی نیست.</p><details><summary>Sources and coverage</summary><pre id="extendedSources" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto"></pre></details><h3>CVE assessments</h3><input class="search" id="cveQuery" aria-label="Search CVE assessments" placeholder="Search CVE assessments"><p class="count" id="cveCount"></p><div style="overflow:auto;max-height:55vh"><table><thead id="cveHead"></thead><tbody id="cveBody"></tbody></table></div><h3>Shared .NET runtimes</h3><input class="search" id="runtimeQuery" aria-label="Search Shared .NET runtimes" placeholder="Search Shared .NET runtimes"><p class="count" id="runtimeCount"></p><div style="overflow:auto;max-height:55vh"><table><thead id="runtimeHead"></thead><tbody id="runtimeBody"></tbody></table></div><h3>Hosting bundles and ANCM</h3><input class="search" id="hostingQuery" aria-label="Search Hosting bundles and ANCM" placeholder="Search Hosting bundles and ANCM"><p class="count" id="hostingCount"></p><div style="overflow:auto;max-height:55vh"><table><thead id="hostingHead"></thead><tbody id="hostingBody"></tbody></table></div></section>
 <section class="panel" id="discoverySection" hidden><div class="top"><div><h2>Network discovery — devices and audit coverage</h2><p class="meta" id="discoveryMeta"></p><p class="meta" id="discoveryScope"></p></div><button id="downloadDiscovery" type="button">Download discovery JSON</button></div>
 <p class="notice">Discovery is not a security audit. Names and MAC addresses may be stale or conflict; the details include sources and name candidates. An AD name match is not proof of domain membership; no match is not proof of workgroup membership. A device observed only in a cache or lease may be offline. Nonresponding addresses are not listed as offline. OS fingerprints are estimates; Windows-only is a display filter. All devices remain in the full discovery JSON and CSV.</p>
 <div class="toolbar"><input id="discoveryQuery" class="search" aria-label="Search discovered devices" placeholder="Search IP, host name or evidence"><select id="discoveryFilter" aria-label="Discovery filter"><option value="unaudited">No IP-matched audit result</option><option value="noad">No AD match</option><option value="unresolved">No AD match / unresolved identity</option><option value="all">All observed devices</option></select><select id="discoveryOSFilter" aria-label="Operating system filter"><option value="all">All operating systems</option><option value="windows">Windows only</option><option value="unknown">Unknown OS</option><option value="other">Other operating systems</option></select></div>
@@ -2225,7 +2549,8 @@ $body=@"
 <script id="summary-data" type="application/octet-stream">$summaryB64</script>
 <script id="full-data" type="application/octet-stream">$fullB64</script>
 <script id="network-data" type="application/octet-stream">$networkB64</script>
+<script id="extended-data" type="application/octet-stream">$extendedB64</script>
 $script
 "@
-ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.6' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
+ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.7-preview' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
 if ($OpenReport) {Invoke-Item (Join-Path $OutputDirectory 'Report.html')}
