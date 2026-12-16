@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  Version 2.6 | Windows patch and IIS security audit, baseline 2026-12-16.
+  Version 2.7-preview | Windows patch and IIS security audit, baseline 2026-12-16.
   No OS allowlist for inventory/WUA. Unknown CVE baselines remain REVIEW.
   Requires Windows PowerShell 5.1 or compatible Windows host.
   References: https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update
@@ -38,6 +38,11 @@ param(
     [ValidateRange(0,4096)][int]$DiscoveryAdDnsMaxNames=1024, # 0 disables optional AD forward-name correlation
     [string[]]$DiscoveryDhcpServer,
     [string[]]$DiscoveryInventoryCsv,
+    [switch]$MsrcAssessment,
+    [string[]]$MsrcMonth,
+    [string[]]$MsrcCvrfPath,
+    [string]$DotNetReleaseIndexPath,
+    [ValidateRange(5,120)][int]$AdvisoryTimeoutSeconds=45,
     [switch]$ThreatHunt,
     [ValidateRange(1,90)][int]$HuntDays = 30,
     [switch]$OpenReport,
@@ -249,6 +254,58 @@ $worker = {
         $cim = Get-CimInstance Win32_OperatingSystem
         try {$cs=Get-CimInstance Win32_ComputerSystem -ErrorAction Stop; $r.ComputerDomain=[string]$cs.Domain; $r.PartOfDomain=[bool]$cs.PartOfDomain} catch { }
         $r.OS = $cim.Caption; $r.Edition = $os.EditionID
+        $r['OSArchitecture']=[string]$cim.OSArchitecture
+        $r['InstallationType']=[string]$os.InstallationType
+        $r['OSBuildVerified']=($null -ne $os.UBR)
+        $r['ModernRuntimeStatus']='SUCCESS'
+        $r['ModernRuntimes']=@();$r['HostingBundles']=@();$r['AncmModules']=@()
+        # Read inventory only: never launch discovered executables.
+        $roots=@{}
+        try {
+            foreach ($entry in @(@{Path=$env:ProgramFiles;Arch='native'},@{Path=[Environment]::GetEnvironmentVariable('ProgramFiles(x86)');Arch='x86'},@{Path=$env:ProgramW6432;Arch='native'})) {
+                if ($entry.Path) {
+                    $p=Join-Path $entry.Path 'dotnet'
+                    if (Test-Path -LiteralPath $p -PathType Container) {$roots[$p]=$entry.Arch}
+                }
+            }
+            foreach ($reg in @('HKLM:\SOFTWARE\dotnet\Setup\InstalledVersions','HKLM:\SOFTWARE\WOW6432Node\dotnet\Setup\InstalledVersions')) {
+                if (Test-Path -LiteralPath $reg) {
+                    foreach ($arch in @(Get-ChildItem -LiteralPath $reg -ErrorAction Stop)) {
+                        $loc=(Get-ItemProperty -LiteralPath $arch.PSPath -Name InstallLocation -ErrorAction SilentlyContinue).InstallLocation
+                        if ($loc -and $loc -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $loc -PathType Container)) {$roots[$loc.TrimEnd('\')]=$arch.PSChildName}
+                    }
+                }
+            }
+            foreach ($root in $roots.Keys) {
+                foreach ($product in @('Microsoft.NETCore.App','Microsoft.AspNetCore.App','Microsoft.WindowsDesktop.App')) {
+                    $shared=Join-Path $root "shared\$product"
+                    if (-not (Test-Path -LiteralPath $shared -PathType Container)) {continue}
+                    foreach ($dir in @(Get-ChildItem -LiteralPath $shared -Directory -ErrorAction Stop | Where-Object Name -match '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$')) {
+                        $r.ModernRuntimes+=@([pscustomobject]@{Product=$product;Version=$dir.Name;Architecture=$roots[$root];Path=$dir.FullName;Evidence='SHARED_DIRECTORY'})
+                    }
+                }
+            }
+        } catch {$r.ModernRuntimeStatus='PARTIAL';$notes.Add("Modern runtime inventory: $($_.Exception.Message)")}
+        try {
+            foreach ($reg in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
+                if (Test-Path -LiteralPath $reg) {
+                    foreach ($p in @(Get-ItemProperty -Path "$reg\*" -ErrorAction Stop | Where-Object {$_.DisplayName -match '(?i)(Windows Server Hosting|Hosting Bundle|ASP\.NET Core Module)'})) {
+                        $r.HostingBundles+=@([pscustomobject]@{Name=[string]$p.DisplayName;Version=[string]$p.DisplayVersion;Evidence='UNINSTALL_REGISTRY'})
+                    }
+                }
+            }
+        } catch {$r.ModernRuntimeStatus='PARTIAL';$notes.Add('Hosting bundle registry inventory incomplete.')}
+        try {
+            foreach ($pf in @($env:ProgramFiles,$env:ProgramW6432,([Environment]::GetEnvironmentVariable('ProgramFiles(x86)'))) | Where-Object {$_} | Sort-Object -Unique) {
+                foreach ($rel in @('IIS\Asp.Net Core Module\V2\aspnetcorev2.dll','IIS\Asp.Net Core Module\V2\aspnetcorev2_inprocess.dll','IIS\Asp.Net Core Module\V2\aspnetcorev2_outofprocess.dll','IIS\Asp.Net Core Module\aspnetcore.dll')) {
+                    $p=Join-Path $pf $rel
+                    if (Test-Path -LiteralPath $p -PathType Leaf) {
+                        $v=(Get-Item -LiteralPath $p -ErrorAction Stop).VersionInfo
+                        $r.AncmModules+=@([pscustomobject]@{Path=$p;FileVersion=[string]$v.FileVersion;ProductVersion=[string]$v.ProductVersion;Evidence='MODULE_FILE'})
+                    }
+                }
+            }
+        } catch {$r.ModernRuntimeStatus='PARTIAL';$notes.Add('ANCM inventory incomplete.')}
         $b = [int]$os.CurrentBuild; $u = [int]$os.UBR; $isServer = ($cim.ProductType -ne 1); $hasUBR = ($null -ne $os.UBR)
         $r.Build = "$b.$u"; $r.LastBoot = Format-LocalEvidenceTime $cim.LastBootUpTime; $r.LastBootUtc=(Convert-EvidenceUtc $cim.LastBootUpTime $false).ToString('o')
         try {
@@ -283,6 +340,7 @@ $worker = {
         try { $qfe = @(Get-HotFix); $qfeOK = $true }
         catch { $notes.Add("Get-HotFix: $($_.Exception.Message)") }
         $qfeIds = @($qfe | ForEach-Object { $_.HotFixID })
+        $r['InstalledKBs']=@($qfeIds);$r['InstalledKBCoverage']=if ($qfeOK) {'SUCCESS'} else {'UNAVAILABLE'}
         # OS-specific baseline; inventory and WUA remain available on every Windows build.
         $win = @{
             14393=@(9784,'KB5143581'); 17763=@(9625,'KB5143582');
@@ -2203,7 +2261,7 @@ init();
 </script>
 '@
 $body=@"
-<div class="top"><div><h1>IIS Security Auditor v2.6</h1><p class="meta">Baseline: 2026-12-16 &nbsp; | &nbsp; Report: $runTime &nbsp; | &nbsp; Controller time zone: $controllerZone</p><p class="meta">Displayed target timestamps use each server's local Windows time (YYYY-MM-DD HH:mm).</p></div><div class="toolbar"><button id="helpLangTop" type="button" aria-pressed="false">Help: فارسی</button><button id="downloadFull" class="primary" type="button">Download full JSON</button><button id="downloadFiltered" type="button">Download filtered JSON</button></div></div>
+<div class="top"><div><h1>IIS Security Auditor v2.7-preview</h1><p class="meta">Baseline: 2026-12-16 &nbsp; | &nbsp; Report: $runTime &nbsp; | &nbsp; Controller time zone: $controllerZone</p><p class="meta">Displayed target timestamps use each server's local Windows time (YYYY-MM-DD HH:mm).</p></div><div class="toolbar"><button id="helpLangTop" type="button" aria-pressed="false">Help: فارسی</button><button id="downloadFull" class="primary" type="button">Download full JSON</button><button id="downloadFiltered" type="button">Download filtered JSON</button></div></div>
 <div class="cards" id="metrics"></div>
 <section class="panel"><h2>Server audit results</h2>
 <div class="toolbar"><input id="query" class="search" aria-label="Search all fields" placeholder="Search all fields, servers, CVEs, notes"><select id="status" aria-label="Filter by overall status"><option value="">All statuses</option></select></div>
@@ -2227,5 +2285,5 @@ $body=@"
 <script id="network-data" type="application/octet-stream">$networkB64</script>
 $script
 "@
-ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.6' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
+ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.7-preview' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
 if ($OpenReport) {Invoke-Item (Join-Path $OutputDirectory 'Report.html')}
