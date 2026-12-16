@@ -5,6 +5,8 @@ output/
 artifacts/
 *.csv
 Details.json
+NetworkDiscovery.json
+Servers-filtered.json
 Report.html
 hosts.txt
 Servers.txt
