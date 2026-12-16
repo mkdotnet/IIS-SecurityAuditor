@@ -116,3 +116,7 @@ Copy Audit-IISSecurity.ps1 to the target Windows server, review its source, then
 ```
 
 Local execution targets only the current computer. The WUA reboot flag is queried directly on the host; WinRM-specific COM restrictions do not apply, although other local WUA errors may still occur. Do not specify -LocalWuaCollector: no temporary remote task is needed. The full online update search requires access to the configured update source. Reports are generated locally; the HTML dashboard can be opened offline in a modern browser, including on another authorized management computer if the server has no browser (omit -OpenReport in that case). Protect transferred reports as confidential. No updates are installed and no reboot is initiated.
+
+## v2.4 IP and help controls
+
+IPv4 is visible in the essential view; choose IPv6 address or IP inventory for additional evidence. The target-local CIM adapter query does not use controller DNS resolution. Multiple addresses can be normal; no management address is inferred. Help: فارسی / Help: English switches the explanatory text without changing English column names or status values, including while a dialog is open. No translation service or network access is needed.
