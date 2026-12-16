@@ -11,6 +11,7 @@
   Default: local full audit; use -FastOnly to skip online WUA search.
   Optional -LocalWuaCollector uses a temporary local SYSTEM task for the reboot flag only.
   WUA results reflect the configured update source, not the entire MS catalog.
+  -NetworkDiscovery is opt-in. It sends bounded host-discovery probes only to authorized IPv4 scopes; no login attempts to discovered devices.
 #>
 [CmdletBinding(DefaultParameterSetName='Local')]
 param(
@@ -32,6 +33,7 @@ param(
     [ValidateRange(100,10000)][int]$DiscoveryProbeTimeoutMs=750,
     [ValidateRange(30,3600)][int]$DiscoveryTimeoutSeconds=300,
     [ValidateRange(1,16384)][int]$DiscoveryMaxAddresses=4096,
+    [ValidateRange(0,4096)][int]$DiscoveryAdDnsMaxNames=1024, # 0 disables optional AD forward-name correlation
     [string[]]$DiscoveryDhcpServer,
     [string[]]$DiscoveryInventoryCsv,
     [switch]$ThreatHunt,
@@ -725,7 +727,8 @@ function Resolve-DiscoveryADMatch {
     $hits=@($hits | Sort-Object DistinguishedName -Unique)
     if ($hits.Count -gt 1) {return [pscustomobject]@{Status='AMBIGUOUS_AD_MATCH';Record=$null}}
     if ($hits.Count -eq 1) {return [pscustomobject]@{Status='AD_FQDN_MATCH';Record=$hits[0]}}
-    # Never match the short label of a different FQDN/domain.
+    # Never use a short-name match to override an unmatched, qualified DNS name.
+    if (@($valid | Where-Object {$_.Contains('.')}).Count) {return [pscustomobject]@{Status=if ($CatalogStatus -eq 'SUCCESS') {'NO_AD_MATCH'} else {'AD_LOOKUP_INCOMPLETE'};Record=$null}}
     foreach ($n in $valid) {if (-not $n.Contains('.') -and $ShortIndex.ContainsKey($n)) {$hits+=@($ShortIndex[$n])}}
     $hits=@($hits | Sort-Object DistinguishedName -Unique)
     if ($hits.Count -gt 1) {return [pscustomobject]@{Status='AMBIGUOUS_AD_MATCH';Record=$null}}
@@ -794,15 +797,15 @@ function Invoke-NmapDiscovery {
     finally {if ($p) {if (-not $p.HasExited) {try {$p.Kill()} catch {}};$p.Dispose()};Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue}
 }
 function Invoke-NetworkInventory {
-    param([string[]]$Cidr,[int]$Throttle,[int]$ProbeTimeout,[int]$TimeBudget,[int]$MaxAddresses,[string[]]$DhcpServers,[string[]]$InventoryCsv,[object[]]$AuditDetails,[pscredential]$AdCredential)
+    param([string[]]$Cidr,[int]$Throttle,[int]$ProbeTimeout,[int]$TimeBudget,[int]$MaxAddresses,[int]$AdDnsMaxNames,[string[]]$DhcpServers,[string[]]$InventoryCsv,[object[]]$AuditDetails,[pscredential]$AdCredential,[string]$AuditSelectionError='')
     $notes=New-Object 'System.Collections.Generic.List[string]'
-    $meta=[ordered]@{Status='RUNNING';StartedAt=(Get-Date -Format 'yyyy-MM-dd HH:mm');Controller=$env:COMPUTERNAME;Domain='';PartOfDomain=$null;Interfaces=@();Routes=@();Scopes=@();SkippedScopes=@();AddressCount=0;NmapStatus='NOT_CHECKED';NmapPath='';ProbeMethod='NOT_RUN';ProbeCoverage='NOT_RUN';NameCoverage='NOT_RUN';ADCatalogStatus='NOT_RUN';ADCatalogCount=0;DHCPStatus=@();InventoryStatus=@();Notes=@()}
+    $meta=[ordered]@{Status='RUNNING';StartedAt=(Get-Date -Format 'yyyy-MM-dd HH:mm');Controller=$env:COMPUTERNAME;Domain='';PartOfDomain=$null;Interfaces=@();Routes=@();Scopes=@();SkippedScopes=@();AddressCount=0;NmapStatus='NOT_CHECKED';NmapPath='';ProbeMethod='NOT_RUN';ProbeCoverage='NOT_RUN';NameCoverage='NOT_RUN';ADCatalogStatus='NOT_RUN';ADCatalogDomain='';ADCatalogCount=0;ADForwardStatus='NOT_RUN';ADForwardCount=0;AuditSelectionError=$AuditSelectionError;DHCPStatus=@();InventoryStatus=@();Notes=@()}
     $devices=@{};$allowed=@{};$scopes=@();$skipped=@()
     function Add-NetworkEvidence([string]$IP,[string]$Source,[string]$Name='', [string]$Mac='', [string]$Live='OBSERVED_ONLY',[string]$NameSource='', [int]$Rank=0) {
         try {$IP=Convert-DiscoveryIPv4Text (Convert-DiscoveryIPv4Number $IP)} catch {return}
         if (-not $allowed.ContainsKey($IP)) {return}
         if (-not $devices.ContainsKey($IP)) {
-            $devices[$IP]=[ordered]@{IPAddress=$IP;HostName='';FQDN='';NetBIOSName='';DNSAliases='';MACAddress='';OperatingSystem='';OSBuild='';OSSource='';DomainName='';DomainMembership='UNKNOWN';OnlineStatus='OBSERVED_ONLY';HostNameSource='';HostNameConfidence='UNKNOWN';DiscoverySources='';ADMatchStatus='AD_UNAVAILABLE';ADComputerName='';ADEnabled=$null;AuditStatus='NOT_AUDITED';_Sources=@();_Names=@();_Aliases=@();_MACs=@();_Rank=0}
+            $devices[$IP]=[ordered]@{IPAddress=$IP;HostName='';FQDN='';NetBIOSName='';DNSAliases='';MACAddress='';OperatingSystem='';OSBuild='';OSSource='';DomainName='';DomainMembership='UNKNOWN';OnlineStatus='OBSERVED_ONLY';HostNameSource='';HostNameConfidence='UNKNOWN';DiscoverySources='';ADMatchStatus='AD_UNAVAILABLE';ADComputerName='';ADEnabled=$null;AuditStatus='NOT_AUDITED';NameCandidates='';IdentityConflict=$false;_Sources=@();_Names=@();_Aliases=@();_MACs=@();_Rank=0}
         }
         $h=$devices[$IP];$h._Sources=@($h._Sources+$Source | Sort-Object -Unique)
         if ($Live -eq 'RESPONDED') {$h.OnlineStatus='RESPONDED'}
@@ -1020,7 +1023,7 @@ function Invoke-NetworkInventory {
                     Add-NetworkEvidence $item.IPAddress $src $item.Name '' 'OBSERVED_ONLY' $src $rank
                     $h=$devices[$item.IPAddress];$h._Aliases=@($item.Aliases | Where-Object {Test-DiscoveryName $_} | Sort-Object -Unique)
                 }
-                if (Test-DiscoveryName $item.NetBIOSName) {Add-NetworkEvidence $item.IPAddress 'NETBIOS' $item.NetBIOSName '' 'OBSERVED_ONLY' 'NETBIOS' 55}
+                if (Test-DiscoveryName $item.NetBIOSName) {Add-NetworkEvidence $item.IPAddress 'NETBIOS' $item.NetBIOSName '' 'RESPONDED' 'NETBIOS' 55}
             }
             if (-not $names.Complete) {$notes.Add("Name lookup completed $($names.Completed) of $($nameIPs.Count) devices.")}
         } elseif ($nameIPs.Count) {$meta.NameCoverage='PARTIAL';$notes.Add('Time budget exhausted before name lookup.')}
@@ -1029,7 +1032,12 @@ function Invoke-NetworkInventory {
         $fqdnIndex=@{};$shortIndex=@{}
         try {
             if (-not (Get-Command Get-ADComputer -ErrorAction SilentlyContinue)) {Import-Module ActiveDirectory -ErrorAction Stop}
-            $adArgs=@{Filter='*';Properties=@('DNSHostName','OperatingSystem','OperatingSystemVersion','Enabled');ResultSetSize=50001;ErrorAction='Stop'}
+            $domainArgs=@{ErrorAction='Stop'}
+            if ($AdCredential) {$domainArgs.Credential=$AdCredential}
+            if ($meta.PartOfDomain -eq $true -and $meta.Domain) {$domainArgs.Server=$meta.Domain}
+            $adDomain=Get-ADDomain @domainArgs
+            $meta.ADCatalogDomain=[string]$adDomain.DNSRoot
+            $adArgs=@{Filter='*';Properties=@('DNSHostName','OperatingSystem','OperatingSystemVersion','Enabled');ResultSetSize=50001;ErrorAction='Stop';Server=$meta.ADCatalogDomain}
             if ($AdCredential) {$adArgs.Credential=$AdCredential}
             $catalog=@(Get-ADComputer @adArgs)
             $meta.ADCatalogCount=$catalog.Count;$meta.ADCatalogStatus=if ($catalog.Count -ge 50001) {'PARTIAL'} else {'SUCCESS'}
@@ -1038,6 +1046,35 @@ function Invoke-NetworkInventory {
                 if ($ad.Name) {$k=[string]$ad.Name;$shortIndex[$k]=@($shortIndex[$k] | Where-Object {$_})+@($ad)}
             }
         } catch {$meta.ADCatalogStatus='UNAVAILABLE';$notes.Add("AD catalog unavailable: $($_.Exception.Message)")}
+        # Resolve some AD DNS names forward only to enrich already observed, unnamed IPs.
+        # A DNS mapping is a candidate, not an authenticated computer identity.
+        $unnamed=@($devices.Values | Where-Object {-not $_.HostName} | ForEach-Object {$_.IPAddress})
+        if ($AdDnsMaxNames -eq 0) {$meta.ADForwardStatus='DISABLED'}
+        elseif ($meta.ADCatalogStatus -notin @('SUCCESS','PARTIAL')) {$meta.ADForwardStatus='AD_UNAVAILABLE'}
+        elseif (-not $unnamed.Count) {$meta.ADForwardStatus='NOT_NEEDED'}
+        elseif ([datetime]::UtcNow -ge $deadline) {$meta.ADForwardStatus='TIME_BUDGET_EXHAUSTED'}
+        else {
+            $candidates=@($fqdnIndex.Keys | Where-Object {Test-DiscoveryName $_} | Sort-Object)
+            $selected=@($candidates | Select-Object -First $AdDnsMaxNames)
+            if ($selected.Count) {
+                $forwardProbe={
+                    param($name,$ms)
+                    $addresses=@()
+                    try {
+                        $t=[Net.Dns]::GetHostAddressesAsync([string]$name)
+                        if ($t.Wait([int][math]::Max(500,$ms)) -and $t.Status -eq 'RanToCompletion') {$addresses=@($t.Result | ForEach-Object {$_.ToString()})}
+                    } catch {}
+                    [pscustomobject]@{Name=$name;Addresses=$addresses}
+                }
+                $forward=Invoke-DiscoveryParallel $selected $forwardProbe $Throttle $ProbeTimeout $deadline
+                $meta.ADForwardCount=$forward.Completed
+                $meta.ADForwardStatus=if ($forward.Complete -and $candidates.Count -le $AdDnsMaxNames) {'SUCCESS'} else {'PARTIAL'}
+                $unnamedIndex=@{};foreach ($ip in $unnamed) {$unnamedIndex[$ip]=$true}
+                foreach ($entry in $forward.Results) {foreach ($ip in $entry.Addresses) {
+                    if ($unnamedIndex.ContainsKey($ip)) {Add-NetworkEvidence $ip 'AD_DNS_FORWARD' $entry.Name '' 'OBSERVED_ONLY' 'AD_DNS_FORWARD' 45}
+                }}
+            } else {$meta.ADForwardStatus='NO_NAMES'}
+        }
         $auditNames=@{}
         foreach ($item in $AuditDetails) {
             foreach ($name in @([string]$item.Target,[string]$item.Data.ComputerName)) {if (Test-DiscoveryName $name) {$auditNames[$name.TrimEnd('.')]=[string]$item.Data.Overall}}
@@ -1057,6 +1094,10 @@ function Invoke-NetworkInventory {
                 }}
             }
             $h.DNSAliases=@($h._Aliases | Where-Object {$_ -ne $h.FQDN} | Sort-Object -Unique) -join ', '
+            $h.NameCandidates=$h._Names -join ', '
+            # Different short labels or conflicting MACs must not be reported as a high-confidence identity.
+            $distinctNames=@($h._Names | ForEach-Object {$_.Split('.')[0]} | Sort-Object -Unique)
+            if ($distinctNames.Count -gt 1 -or $h._MACs.Count -gt 1) {$h.IdentityConflict=$true;$h.HostNameConfidence='LOW'}
             $h.DiscoverySources=$h._Sources -join '; '
         }
         $meta.Status=if ($meta.ProbeCoverage -eq 'SUCCESS' -and $meta.NameCoverage -in @('SUCCESS','NO_HOSTS') -and -not $skipped.Count) {'COMPLETED'} else {'PARTIAL'}
@@ -1064,6 +1105,7 @@ function Invoke-NetworkInventory {
     $meta.Notes=$notes.ToArray();$meta.CompletedAt=(Get-Date -Format 'yyyy-MM-dd HH:mm')
     $output=@(foreach ($h in $devices.Values | Sort-Object {Convert-DiscoveryIPv4Number $_.IPAddress}) {
         $h.DiscoverySources=$h._Sources -join '; '
+        $h.NameCandidates=$h._Names -join ', '
         $out=[ordered]@{};foreach ($key in $h.Keys) {if (-not $key.StartsWith('_')) {$out[$key]=$h[$key]}}
         [pscustomobject]$out
     })
@@ -1071,9 +1113,11 @@ function Invoke-NetworkInventory {
 }
 
 $targets = @()
+$auditSelectionError=''
 if ($PSCmdlet.ParameterSetName -eq 'Local') { $targets = @($env:COMPUTERNAME) }
 elseif ($PSCmdlet.ParameterSetName -eq 'Names') { $targets = @($ComputerName | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique) }
 else {
+    try {
     Import-Module ActiveDirectory -ErrorAction Stop
     $ad = @{ Filter='Enabled -eq $true -and OperatingSystem -like "*Windows Server*"'; Properties=@('DNSHostName','OperatingSystem') }
     if ($AllDomainComputers) {$ad.Filter='Enabled -eq $true'}
@@ -1081,8 +1125,13 @@ else {
     if ($Credential) { $ad.Credential = $Credential }
     # All enabled Windows Server objects are included, even if AD OS data is stale.
     $targets = @(Get-ADComputer @ad | ForEach-Object { if ($_.DNSHostName) { $_.DNSHostName } else { $_.Name } } | Sort-Object -Unique)
+    } catch {if (-not $NetworkDiscovery) {throw};$auditSelectionError=$_.Exception.Message;Write-Warning "AD audit target selection failed: $auditSelectionError"}
 }
-if (-not $targets.Count) { throw 'No target computers found. Check scope / AD permissions.' }
+if (-not $targets.Count) {
+    if (-not $NetworkDiscovery) {throw 'No target computers found. Check scope / AD permissions.'}
+    if (-not $auditSelectionError) {$auditSelectionError='No audit target computers found.'}
+    Write-Warning 'No security audit targets; the opted-in network inventory will still run.'
+}
 $null = New-Item -ItemType Directory -Path $OutputDirectory -Force
 $rows = New-Object 'System.Collections.Generic.List[object]'
 $updates = New-Object 'System.Collections.Generic.List[object]'
@@ -1099,7 +1148,8 @@ function Add-Result($target,$data,$failure) {
     $rows.Add(($data | Select-Object -Property (@(@{n='Target';e={$target}}) + $fields)))
 }
 function Save-Reports {
-    $rows.ToArray() | Export-Csv -Path (Join-Path $OutputDirectory 'Servers.csv') -NoTypeInformation -Encoding UTF8
+    if ($rows.Count) {$rows.ToArray() | Export-Csv -Path (Join-Path $OutputDirectory 'Servers.csv') -NoTypeInformation -Encoding UTF8}
+    else {'Target,Overall,Notes' | Set-Content -Path (Join-Path $OutputDirectory 'Servers.csv') -Encoding UTF8}
     $upPath = Join-Path $OutputDirectory 'MissingUpdates.csv'
     if ($updates.Count) { $updates.ToArray() | Export-Csv -Path $upPath -NoTypeInformation -Encoding UTF8 }
     else { '"Target","ComputerName","KB","Title","Severity","SecurityOrCritical","Hidden","Categories","UpdateId"' | Set-Content -Path $upPath -Encoding UTF8 }
@@ -1140,6 +1190,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Local') {
         Save-Reports
     }
 }
+if (-not $rows.Count) {Save-Reports}
 $rows | Select-Object Target,IIS,Build,Framework,WindowsStatus,DotNetStatus,SecurityPatchRestartStatus,GeneralRebootStatus,WuaRebootStatus,ScanStatus,Overall | Format-Table -AutoSize
 Write-Host "`nSummary:" -ForegroundColor Cyan
 $rows | Group-Object Overall | Select-Object Count,Name | Format-Table -AutoSize
@@ -1148,10 +1199,10 @@ Write-Host "Reports saved to: $OutputDirectory" -ForegroundColor Cyan
 # Discovery is opt-in and does not change security audit targets or Overall.
 $networkInventory=[pscustomobject]@{Metadata=[pscustomobject]@{Status='NOT_RUN'};Hosts=@()}
 if ($NetworkDiscovery) {
-    $networkInventory=Invoke-NetworkInventory -Cidr $DiscoveryCidr -Throttle $DiscoveryThrottleLimit -ProbeTimeout $DiscoveryProbeTimeoutMs -TimeBudget $DiscoveryTimeoutSeconds -MaxAddresses $DiscoveryMaxAddresses -DhcpServers $DiscoveryDhcpServer -InventoryCsv $DiscoveryInventoryCsv -AuditDetails ($details.ToArray()) -AdCredential $Credential
+    $networkInventory=Invoke-NetworkInventory -Cidr $DiscoveryCidr -Throttle $DiscoveryThrottleLimit -ProbeTimeout $DiscoveryProbeTimeoutMs -TimeBudget $DiscoveryTimeoutSeconds -MaxAddresses $DiscoveryMaxAddresses -AdDnsMaxNames $DiscoveryAdDnsMaxNames -DhcpServers $DiscoveryDhcpServer -InventoryCsv $DiscoveryInventoryCsv -AuditDetails ($details.ToArray()) -AdCredential $Credential -AuditSelectionError $auditSelectionError
     $networkInventory.Hosts | Select-Object IPAddress,HostName,ADMatchStatus,AuditStatus,OnlineStatus,HostNameConfidence | Format-Table -AutoSize
     if (@($networkInventory.Hosts).Count) {$networkInventory.Hosts | Export-Csv -Path (Join-Path $OutputDirectory 'NetworkDiscovery.csv') -NoTypeInformation -Encoding UTF8}
-    else {'IPAddress,HostName,FQDN,NetBIOSName,DNSAliases,MACAddress,OperatingSystem,OSBuild,OSSource,DomainName,DomainMembership,OnlineStatus,HostNameSource,HostNameConfidence,DiscoverySources,ADMatchStatus,ADComputerName,ADEnabled,AuditStatus' | Set-Content -Path (Join-Path $OutputDirectory 'NetworkDiscovery.csv') -Encoding UTF8}
+    else {'IPAddress,HostName,FQDN,NetBIOSName,DNSAliases,MACAddress,OperatingSystem,OSBuild,OSSource,DomainName,DomainMembership,OnlineStatus,HostNameSource,HostNameConfidence,DiscoverySources,ADMatchStatus,ADComputerName,ADEnabled,AuditStatus,NameCandidates,IdentityConflict' | Set-Content -Path (Join-Path $OutputDirectory 'NetworkDiscovery.csv') -Encoding UTF8}
     ConvertTo-Json -InputObject $networkInventory -Depth 10 | Set-Content -Path (Join-Path $OutputDirectory 'NetworkDiscovery.json') -Encoding UTF8
     Write-Host "Network discovery: $($networkInventory.Metadata.Status); $(@($networkInventory.Hosts).Count) observed devices." -ForegroundColor Cyan
 }
@@ -1277,7 +1328,7 @@ HiddenSecurity:["Hidden security","Count of offered security/critical updates ma
 Notes:["Notes","Diagnostics and collection limitations.","Read for affected checks, then retry only those checks if needed."]
 };
 const defaults=["Target","IPAddress","Overall","Build","CVE142748","CVE105519","CVE145705","SecurityPatchRestartStatus","GeneralRebootStatus","RebootEvidenceCoverage","ScanStatus","MissingSecurity","HighFindingsCount"];
-const keys=[...new Set(rows.flatMap(r=>Object.keys(r)))];
+const keys=rows.length?[...new Set(rows.flatMap(r=>Object.keys(r)))]:["Target","Overall"];
 const order=[...defaults.filter(k=>keys.includes(k)),...keys.filter(k=>!defaults.includes(k))];
 const visible=new Set(defaults.filter(k=>keys.includes(k)));
 const statusHelp={
@@ -2011,7 +2062,7 @@ function initDiscovery(){
  byId("discoveryMeta").textContent=meta.Status+" | "+(meta.AddressCount||0)+" scoped addresses | "+devices.length+" observed devices | "+(meta.ProbeMethod||"")+" | AD: "+(meta.ADCatalogStatus||"");
  byId("discoveryScope").textContent="Scopes: "+(meta.Scopes||[]).join(", ");
  byId("discoveryDetails").textContent=JSON.stringify(meta,null,2);
- const cols=["IPAddress","HostName","FQDN","NetBIOSName","MACAddress","ADMatchStatus","AuditStatus","OnlineStatus","HostNameConfidence","DiscoverySources"];
+ const cols=["IPAddress","HostName","FQDN","NetBIOSName","MACAddress","ADMatchStatus","AuditStatus","OnlineStatus","HostNameSource","HostNameConfidence","IdentityConflict","DiscoverySources"];
  const tr=el("tr");for(const key of cols){tr.append(el("th",key))}tr.append(el("th","Details"));head.append(tr);
  function draw(){
   const q=query.value.trim().toLowerCase(),mode=filter.value;body.replaceChildren();
@@ -2043,8 +2094,8 @@ $body=@"
 <noscript><p>JavaScript is required for this offline dashboard. Open Servers.csv or Details.json for the same data.</p></noscript>
 </section>
 <section class="panel" id="discoverySection" hidden><div class="top"><div><h2>Network discovery — devices and audit coverage</h2><p class="meta" id="discoveryMeta"></p><p class="meta" id="discoveryScope"></p></div><button id="downloadDiscovery" type="button">Download discovery JSON</button></div>
-<p class="notice">Discovery is not a security audit. An AD name match is not proof of domain membership; no match is not proof of workgroup membership. A device observed only in a cache or lease may be offline. Nonresponding addresses are not listed as offline.</p>
-<div class="toolbar"><input id="discoveryQuery" class="search" aria-label="Search discovered devices" placeholder="Search IP, host name or evidence"><select id="discoveryFilter" aria-label="Discovery filter"><option value="unaudited">Not fully audited</option><option value="noad">No AD match</option><option value="unresolved">No AD match / unresolved identity</option><option value="all">All observed devices</option></select></div>
+<p class="notice">Discovery is not a security audit. Names and MAC addresses may be stale or conflict; the details include sources and name candidates. An AD name match is not proof of domain membership; no match is not proof of workgroup membership. A device observed only in a cache or lease may be offline. Nonresponding addresses are not listed as offline.</p>
+<div class="toolbar"><input id="discoveryQuery" class="search" aria-label="Search discovered devices" placeholder="Search IP, host name or evidence"><select id="discoveryFilter" aria-label="Discovery filter"><option value="unaudited">No IP-matched audit result</option><option value="noad">No AD match</option><option value="unresolved">No AD match / unresolved identity</option><option value="all">All observed devices</option></select></div>
 <p class="count" id="discoveryCount"></p><div style="overflow:auto;max-height:65vh"><table aria-label="Network discovery"><thead id="discoveryHead"></thead><tbody id="discoveryRows"></tbody></table></div>
 <details><summary>Discovery scope, sources and limitations</summary><p dir="rtl" lang="fa">این بخش تجهیزات مشاهده‌شده در شبکه را نشان می‌دهد، نه نتیجه ممیزی امنیتی آن‌ها. نبود نام در AD به معنی عضو نبودن دستگاه در دامین نیست. اگر دستگاه ممیزی نشده باشد، برای بررسی آن باید جداگانه با دسترسی مجاز اقدام کنید. پاسخ ندادن به Ping نیز به معنی خاموش بودن نیست.</p><pre id="discoveryDetails" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto"></pre></details></section>
 <details class="panel notice"><summary>How to interpret this report and its limitations</summary>
