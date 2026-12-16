@@ -78,3 +78,7 @@ WuaDirectStatus / WuaDirectError preserve the initial COM diagnostic. WuaRebootS
 IPAddress contains the comma-separated IPv4 addresses reported by IP-enabled target adapters, excluding loopback and unspecified addresses. IPv6Address includes reported IPv6 addresses (including link-local) with the same exclusions. IPInventoryStatus distinguishes SUCCESS, NO_ADDRESSES and UNAVAILABLE. Failed remote targets have no verified IP inventory. These values do not identify a unique management interface or prove connectivity. Treat address data as confidential. IPv4 is visible by default; IPv6 and inventory coverage are optional columns.
 
 Help: فارسی / Help: English switches only descriptions, status explanations and recommended actions. Column titles, status codes, report controls and export schema stay English. Persian prose is right-to-left. Both language catalogs are embedded for offline operation.
+
+## Persian help wording (v2.4.1)
+
+All Persian column and state descriptions and actions were rewritten for practical administrator use rather than literal translation. Technical identifiers and field titles remain English. Count-based messages distinguish high findings, hidden security updates and offered security updates. The audit engine, statuses and export schema are unchanged.
