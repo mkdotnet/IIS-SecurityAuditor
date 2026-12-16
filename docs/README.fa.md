@@ -54,7 +54,7 @@ Unblock-File .\Audit-IISSecurity.ps1
 برای بررسی اختیاری WUA Reboot Flag روی یک سرور مجاز:
 
 ```powershell
-.\Audit-IISSecurity.ps1 -ComputerName IIS2022 -FastOnly -LocalWuaCollector -OpenReport
+.\Audit-IISSecurity.ps1 -ComputerName IIS-01.example.test -FastOnly -LocalWuaCollector -OpenReport
 ```
 
 این گزینه روی سرور مقصد یک Scheduled Task موقت با حساب SYSTEM ایجاد می‌کند، فقط Reboot Flag را می‌خواند و برای حذف Task تلاش می‌کند. در صورت قطع ناگهانی اسکن، Task باقیمانده را بررسی کنید. در حالت پیش‌فرض هیچ Taskی ایجاد نمی‌شود. این قابلیت جایگزین اسکن کامل Windows Update نیست.
