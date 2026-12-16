@@ -1,6 +1,6 @@
 # Architecture and roadmap
 
-## Current layout (2.4)
+## Current layout (2.5)
 
 The current tool is deliberately a self-contained PowerShell script for straightforward copying and WinRM execution.
 
@@ -43,3 +43,7 @@ The controller writes standalone CSV/JSON and embeds UTF-8 base64 summary and fu
 The worker formats human timestamps in target-local Windows time to the minute but preserves precise UTC fields and original UTC comparison logic. Initial and final WUA reboot results are separate; successful fallback suppresses the obsolete Notes warning.
 
 In v2.4, the worker queries IP-enabled network adapters locally via CIM and exports IPv4/IPv6 inventories plus coverage. The offline report embeds parallel English/Persian help catalogs; only explanatory paragraphs and recommended actions switch language and direction. Raw report field names and state codes remain stable.
+
+## Optional controller-side network discovery
+
+The single-file controller builds an authorized bounded IPv4 address plan from explicit CIDRs or private configured adapter subnets. It combines pre/post neighbor cache, existing audit identity, optional DHCP/import data, Nmap host discovery (native parallel fallback), bounded name resolution and AD candidate correlation. Results remain independent of patch audit rows and are embedded as base64 JSON with a separate safe DOM table. See [network discovery architecture and limitations](NETWORK-DISCOVERY.md).
