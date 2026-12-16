@@ -7,7 +7,7 @@ $root=Split-Path -Parent $PSScriptRoot
 $tokens=$null; $errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Audit-IISSecurity.ps1'),[ref]$tokens,[ref]$errors)
 if ($errors.Count) {throw ($errors | Out-String)}
-foreach ($name in @('Convert-EvidenceUtc','Get-DotNetParentKB','Resolve-PatchChronology','Get-RebootSummary')) {
+foreach ($name in @('Convert-EvidenceUtc','Format-LocalEvidenceTime','Get-DotNetParentKB','Resolve-PatchChronology','Get-RebootSummary')) {
     $nodes=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true))
     if ($nodes.Count -ne 1) {throw "Expected exactly one helper: $name"}
     . ([scriptblock]::Create($nodes[0].Extent.Text))
@@ -33,6 +33,8 @@ Assert-Equal $p.Status 'VERIFIED' 'Parent event corroborated by component QFE'
 Assert-Equal $p.MatchedKB 'KB5139776' 'Parent matched'
 Assert-Equal $p.Source 'SYSTEM_EVENT19' 'System log source'
 Assert-Equal $p.Precision 'EXACT' 'Parent event precision'
+Assert-Equal $p.InstalledAt '2026-12-17 10:00' 'Target-local readable timestamp'
+Assert-Equal $p.TimeUtc.Kind ([DateTimeKind]::Utc) 'Exact machine timestamp remains UTC'
 $p=Resolve-PatchChronology -KB 'KB5137287' -ParentKB $parent -Events @($event) -Boot $boot
 Assert-Equal $p.Status 'UNVERIFIED' 'Parent alone cannot prove component chronology'
 $op=[pscustomobject]@{TimeCreated=[datetime]'2026-12-21T10:00:00';Text='Update KB5137287';Source='OPERATIONAL_EVENT19'}
@@ -43,6 +45,7 @@ $oldParent=[pscustomobject]@{TimeCreated=[datetime]'2026-12-16T10:00:00';Text='K
 $p=Resolve-PatchChronology -KB 'KB5137287' -ParentKB $parent -Events @($oldParent) -Qfe @($qfe) -Boot $boot
 Assert-Equal $p.Status 'DATE_ONLY_BEFORE_BOOT' 'Ignore event older than component QFE date'
 Assert-Equal $p.Precision 'DATE_ONLY' 'Date-only fallback'
+Assert-Equal $p.InstalledAt '2026-12-17' 'Date-only evidence has no invented time'
 $qSame=[pscustomobject]@{HotFixID='KB5137287';InstalledOn=$boot.Date}
 $p=Resolve-PatchChronology -KB 'KB5137287' -Qfe @($qSame) -Boot $boot
 Assert-Equal $p.Status 'SAME_DAY_UNVERIFIED' 'Same-day QFE cannot establish chronology'
