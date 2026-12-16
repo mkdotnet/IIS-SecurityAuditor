@@ -4,7 +4,7 @@
 
 Read-only by default PowerShell auditing for Windows patch compliance, IIS, ASP.NET and Active Directory estates.
 
-**Version 2.4.1 | CVE baseline: 2026-12-16 | Preview**
+**Version 2.5 | CVE baseline: 2026-12-16 | Preview**
 
 Designed for administrators managing multiple Windows servers, including hosts without IIS. Collects local or authenticated remote evidence and produces CSV, JSON and a self-contained HTML report. It does not exploit vulnerabilities, install updates, restart servers, recycle pools or change security settings.
 
@@ -57,6 +57,8 @@ The download links track the latest main branch, not an immutable versioned rele
 
 ## Features
 
+- Optional network discovery with Nmap priority and native fallback; separate inventory of devices without an IP-matched security audit or matching AD name.
+
 - Active Directory discovery, OU filtering, explicit host lists and parallel Kerberos/WinRM collection.
 - OS build, installed KBs, CBS inventory, reboot evidence and available installation chronology.
 - .NET Framework runtime release, System.Web versions in Framework directories and GAC, and NetFx3 feature inventory.
@@ -76,6 +78,19 @@ The download links track the latest main branch, not an immutable versioned rele
 - Applicable Windows/IIS components and WUA access. Older OS versions may not provide every API or feature.
 
 There is no OS build allowlist for general inventory and WUA scanning. Specific CVE checks depend on dated, embedded servicing baselines. Unsupported or unknown combinations require review rather than automatic clearance. This is not a claim that every OS is supported by Microsoft or tested by this project.
+
+## Optional network discovery (v2.5)
+
+Identify observed Windows, Linux and other devices not present in the selected audit/AD results. This is separate from security auditing and does not attempt to log in to newly discovered hosts.
+
+```powershell
+# Explicitly authorized networks (replace example CIDRs):
+.\Audit-IISSecurity.ps1 -AllDomainServers -FastOnly -NetworkDiscovery -DiscoveryCidr '10.20.1.0/24','10.20.2.0/24' -OpenReport
+```
+
+Omit DiscoveryCidr only if all private subnets configured on IP-enabled local adapters, including VPN/virtual adapters, are authorized. Automatic discovery never expands the routing table/default route. Nmap is optional: the script uses it if installed, otherwise uses native ICMP/TCP, neighbor cache and name resolution. Optional Windows DHCP/CSV enrichment is supported. NetworkDiscovery.csv, NetworkDiscovery.json and a separate HTML section show observed devices, name evidence, AD comparison and audit coverage. An absent AD match is not proof of workgroup membership, and no response is not proof of being offline.
+
+[Network discovery guide, methods, parameters and limitations](docs/NETWORK-DISCOVERY.md)
 
 ## More examples
 
@@ -117,7 +132,7 @@ The default output is `IIS-Audit-yyyyMMdd-HHmmss` under the current directory.
 
 A baseline PASS is not proof of no compromise, a supported OS lifecycle or universal patch compliance. A WUA success only covers updates offered by the configured source. WSUS synchronization, approvals, supersedence, product selection and policies affect coverage. Remote COM access can fail with 0x80070005; the script records incomplete scans. Module file versions describe backing files, not memory integrity. A non-running worker cannot be assessed. Findings are not a vulnerability count.
 
-Version 2.4.1 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
+Version 2.5 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
 
 ## Documentation
 
