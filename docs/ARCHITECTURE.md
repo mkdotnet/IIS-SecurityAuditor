@@ -1,6 +1,6 @@
 # Architecture and roadmap
 
-## Current layout (2.3)
+## Current layout (2.4)
 
 The current tool is deliberately a self-contained PowerShell script for straightforward copying and WinRM execution.
 
@@ -41,3 +41,5 @@ An optional local SYSTEM task reads only the reboot flag when direct remote COM 
 The controller writes standalone CSV/JSON and embeds UTF-8 base64 summary and full detail JSON into the self-contained HTML. Browser code uses textContent and DOM construction (not untrusted innerHTML); exported data never becomes executable markup. The browser builds a selectable, sortable and filterable table, field/state help dialogs and local Blob downloads. It has no network dependencies. Full detailed data remains embedded regardless of visible columns.
 
 The worker formats human timestamps in target-local Windows time to the minute but preserves precise UTC fields and original UTC comparison logic. Initial and final WUA reboot results are separate; successful fallback suppresses the obsolete Notes warning.
+
+In v2.4, the worker queries IP-enabled network adapters locally via CIM and exports IPv4/IPv6 inventories plus coverage. The offline report embeds parallel English/Persian help catalogs; only explanatory paragraphs and recommended actions switch language and direction. Raw report field names and state codes remain stable.
