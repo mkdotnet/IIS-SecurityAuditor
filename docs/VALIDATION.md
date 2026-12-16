@@ -40,3 +40,22 @@ Use authorized disposable or snapshotted systems. Record exact OS build, edition
 7. Record results with sanitized evidence and the exact Git commit.
 
 The repository does not claim that these tests have already passed.
+
+## Restart evidence regression suite (v2.2)
+
+```powershell
+powershell.exe -NoProfile -File .\tests\Test-Syntax.ps1
+powershell.exe -NoProfile -File .\tests\Test-RestartEvidence.ps1
+```
+
+The second script extracts and invokes pure helpers from the auditor AST and uses synthetic fixtures. It covers parent mapping and corroboration, latest exact evidence, stale parent events, KB number boundaries, QFE date-only and same-day evidence, CBS installed versus pending, Hotpatch unknown chronology, and partial/complete reboot evidence.
+
+Additional Windows integration cases (not covered by the pure test):
+- Local versus WinRM access to Microsoft.Update.SystemInfo; no changes to security policy.
+- System Event 19 available while Operational has no matching records; both logs absent, disabled or denied.
+- WUA Search and QueryHistory still work independently when reboot COM access fails.
+- CBS PackagesPending, missing/unreadable registry probes, reboot after patch versus unrelated later driver updates.
+- Explicit local WUA task success, timeout, failure, cleanup, interruption and no task created on default execution.
+- Confirm CSV, JSON, HTML and console expose independent restart states; never infer False from inaccessible evidence.
+
+The workflow checks parsing and pure helper assertions; it does not run remote infrastructure scans.
