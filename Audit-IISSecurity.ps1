@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  Version 2.4.1 | Windows patch and IIS security audit, baseline 2026-12-16.
+  Version 2.5 | Windows patch and IIS security audit, baseline 2026-12-16.
   No OS allowlist for inventory/WUA. Unknown CVE baselines remain REVIEW.
   Requires Windows PowerShell 5.1 or compatible Windows host.
   References: https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update
@@ -26,6 +26,14 @@ param(
     [switch]$LocalWuaCollector, # Opt-in: temporary SYSTEM task for the WUA reboot flag on remote targets
     [Parameter(Mandatory,ParameterSetName='AllComputers')]
     [Parameter(ParameterSetName='OU')][switch]$AllDomainComputers, # Include workstations and missing AD OS metadata
+    [switch]$NetworkDiscovery,
+    [string[]]$DiscoveryCidr,
+    [ValidateRange(1,64)][int]$DiscoveryThrottleLimit=24,
+    [ValidateRange(100,10000)][int]$DiscoveryProbeTimeoutMs=750,
+    [ValidateRange(30,3600)][int]$DiscoveryTimeoutSeconds=300,
+    [ValidateRange(1,16384)][int]$DiscoveryMaxAddresses=4096,
+    [string[]]$DiscoveryDhcpServer,
+    [string[]]$DiscoveryInventoryCsv,
     [switch]$ThreatHunt,
     [ValidateRange(1,90)][int]$HuntDays = 30,
     [switch]$OpenReport,
@@ -196,7 +204,7 @@ $worker = {
     }
     $r = [ordered]@{
         ComputerName=$env:COMPUTERNAME; ScanTimeUtc=[datetime]::UtcNow.ToString('o'); ScanTimeLocal=(Format-LocalEvidenceTime ([datetime]::Now)); TimeZone=[TimeZoneInfo]::Local.Id; TimeZoneOffset=[datetimeoffset]::Now.ToString('zzz'); BaselineDate='2026-12-16';
-        IPAddress=''; IPv6Address=''; IPInventoryStatus='NOT_CHECKED';
+        IPAddress=''; IPv6Address=''; IPInventoryStatus='NOT_CHECKED'; ComputerDomain=''; PartOfDomain=$null;
         OS=''; Edition=''; Build=''; RequiredBuild=''; IIS='UNKNOWN'; Framework='UNKNOWN'; Release=$null; DotNetVersion='';
         SystemWeb64=''; SystemWeb32=''; WindowsKB=''; WindowsKBEvidence=''; WindowsStatus='UNKNOWN';
         DotNetKB=''; DotNetKBEvidence=''; DotNetStatus='UNKNOWN'; LastBoot=''; LastBootUtc=''; PendingReboot=$null;
@@ -234,6 +242,7 @@ $worker = {
         } catch {$r.IPInventoryStatus='UNAVAILABLE';$notes.Add("IP inventory: $($_.Exception.Message)")}
         $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
         $cim = Get-CimInstance Win32_OperatingSystem
+        try {$cs=Get-CimInstance Win32_ComputerSystem -ErrorAction Stop; $r.ComputerDomain=[string]$cs.Domain; $r.PartOfDomain=[bool]$cs.PartOfDomain} catch { }
         $r.OS = $cim.Caption; $r.Edition = $os.EditionID
         $b = [int]$os.CurrentBuild; $u = [int]$os.UBR; $isServer = ($cim.ProductType -ne 1); $hasUBR = ($null -ne $os.UBR)
         $r.Build = "$b.$u"; $r.LastBoot = Format-LocalEvidenceTime $cim.LastBootUpTime; $r.LastBootUtc=(Convert-EvidenceUtc $cim.LastBootUpTime $false).ToString('o')
@@ -669,6 +678,398 @@ $worker = {
     [pscustomobject]$r
 }
 
+# Optional controller-side network inventory. No credential attempts on discovered hosts.
+function Convert-DiscoveryIPv4Number([string]$Address) {
+    if ($Address -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {throw "Invalid IPv4 address: $Address"}
+    $p=@($Address.Split('.') | ForEach-Object {[int]$_})
+    if (@($p | Where-Object {$_ -gt 255}).Count) {throw "Invalid IPv4 address: $Address"}
+    return [uint64]($p[0]*16777216L+$p[1]*65536L+$p[2]*256L+$p[3])
+}
+function Convert-DiscoveryIPv4Text([uint64]$Number) {
+    return ('{0}.{1}.{2}.{3}' -f (($Number -shr 24) -band 255),(($Number -shr 16) -band 255),(($Number -shr 8) -band 255),($Number -band 255))
+}
+function Get-DiscoveryRange([string]$Cidr) {
+    if ($Cidr -notmatch '^(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})$') {throw "Invalid IPv4 CIDR: $Cidr"}
+    $prefix=[int]$Matches[2];$ip=Convert-DiscoveryIPv4Number $Matches[1]
+    if ($prefix -gt 32) {throw "Invalid prefix: $Cidr"}
+    $size=[uint64][math]::Pow(2,32-$prefix)
+    $start=[uint64]([math]::Floor($ip/$size)*$size);$end=$start+$size-1
+    # Reject non-unicast / loopback / link-local / multicast scopes.
+    foreach ($r in @(@(0L,16777215L),@(2130706432L,2147483647L),@(2851995648L,2852061183L),@(3758096384L,4294967295L))) {
+        if ($start -le $r[1] -and $end -ge $r[0]) {throw "Special-purpose scope is not supported: $Cidr"}
+    }
+    $first=$start;$last=$end
+    if ($prefix -le 30) {$first++;$last--}
+    $private=($start -ge 167772160L -and $end -le 184549375L) -or ($start -ge 2886729728L -and $end -le 2887778303L) -or ($start -ge 3232235520L -and $end -le 3232301055L)
+    [pscustomobject]@{CIDR="$(Convert-DiscoveryIPv4Text $start)/$prefix";First=$first;Last=$last;Count=($last-$first+1);Private=$private}
+}
+function Get-DiscoveryPrefix([string]$Mask) {
+    $binary=[Convert]::ToString([long](Convert-DiscoveryIPv4Number $Mask),2).PadLeft(32,'0')
+    if ($binary -notmatch '^1*0*$') {throw "Invalid subnet mask: $Mask"}
+    return $binary.TrimEnd('0').Length
+}
+function Test-DiscoveryName([string]$Name) {
+    if (-not $Name) {return $false}
+    $n=$Name.Trim().TrimEnd('.')
+    if ($n.Length -gt 253 -or $n -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$') {return $false}
+    $parsed=$null
+    return (-not [Net.IPAddress]::TryParse($n,[ref]$parsed))
+}
+function Resolve-DiscoveryADMatch {
+    param([string[]]$Names,[hashtable]$FqdnIndex,[hashtable]$ShortIndex,[string]$CatalogStatus)
+    if ($CatalogStatus -notin @('SUCCESS','PARTIAL')) {return [pscustomobject]@{Status='AD_UNAVAILABLE';Record=$null}}
+    $valid=@($Names | Where-Object {Test-DiscoveryName $_} | Sort-Object -Unique)
+    if (-not $valid.Count) {return [pscustomobject]@{Status='NAME_UNKNOWN';Record=$null}}
+    $hits=@()
+    foreach ($n in $valid) {if ($n.Contains('.') -and $FqdnIndex.ContainsKey($n.TrimEnd('.'))) {$hits+=@($FqdnIndex[$n.TrimEnd('.')])}}
+    $hits=@($hits | Sort-Object DistinguishedName -Unique)
+    if ($hits.Count -gt 1) {return [pscustomobject]@{Status='AMBIGUOUS_AD_MATCH';Record=$null}}
+    if ($hits.Count -eq 1) {return [pscustomobject]@{Status='AD_FQDN_MATCH';Record=$hits[0]}}
+    # Never match the short label of a different FQDN/domain.
+    foreach ($n in $valid) {if (-not $n.Contains('.') -and $ShortIndex.ContainsKey($n)) {$hits+=@($ShortIndex[$n])}}
+    $hits=@($hits | Sort-Object DistinguishedName -Unique)
+    if ($hits.Count -gt 1) {return [pscustomobject]@{Status='AMBIGUOUS_AD_MATCH';Record=$null}}
+    if ($hits.Count -eq 1) {return [pscustomobject]@{Status='AD_SHORT_NAME_MATCH';Record=$hits[0]}}
+    [pscustomobject]@{Status=if ($CatalogStatus -eq 'SUCCESS') {'NO_AD_MATCH'} else {'AD_LOOKUP_INCOMPLETE'};Record=$null}
+}
+function Invoke-DiscoveryParallel {
+    param([string[]]$Addresses,[scriptblock]$Code,[int]$Throttle,[int]$TimeoutMs,[datetime]$Deadline)
+    $pool=[runspacefactory]::CreateRunspacePool(1,$Throttle)
+    $result=New-Object 'System.Collections.Generic.List[object]';$running=@();$done=0;$errors=0
+    try {
+        $pool.Open()
+        for ($i=0;$i -lt $Addresses.Count -and [datetime]::UtcNow -lt $Deadline;$i+=$Throttle) {
+            $running=@()
+            foreach ($ip in $Addresses[$i..([math]::Min($i+$Throttle-1,$Addresses.Count-1))]) {
+                $ps=[powershell]::Create();$ps.RunspacePool=$pool
+                try {
+                    $null=$ps.AddScript($Code.ToString()).AddArgument($ip).AddArgument($TimeoutMs)
+                    $running+=@([pscustomobject]@{PS=$ps;Handle=$ps.BeginInvoke()})
+                } catch {$ps.Dispose();$errors++}
+            }
+            while (@($running | Where-Object {$null -ne $_.PS}).Count -and [datetime]::UtcNow -lt $Deadline) {
+                foreach ($job in $running) {
+                    if ($null -ne $job.PS -and $job.Handle.IsCompleted) {
+                        try {foreach ($item in $job.PS.EndInvoke($job.Handle)) {$result.Add($item)};if ($job.PS.HadErrors) {$errors++};$done++} catch {$errors++}
+                        finally {$job.PS.Dispose();$job.PS=$null}
+                    }
+                }
+                if (@($running | Where-Object {$null -ne $_.PS}).Count) {Start-Sleep -Milliseconds 25}
+            }
+            foreach ($job in $running) {if ($null -ne $job.PS) {try {$job.PS.Stop()} catch {}; $job.PS.Dispose();$job.PS=$null}}
+            $running=@()
+        }
+    } finally {
+        foreach ($job in $running) {if ($null -ne $job.PS) {try {$job.PS.Stop()} catch {}; $job.PS.Dispose()}}
+        $pool.Dispose()
+    }
+    [pscustomobject]@{Results=$result.ToArray();Completed=$done;Errors=$errors;Complete=($done -eq $Addresses.Count -and $errors -eq 0)}
+}
+function Invoke-NmapDiscovery {
+    param([string]$Executable,[string[]]$Addresses,[int]$Throttle,[int]$TimeoutSeconds)
+    $file=Join-Path ([IO.Path]::GetTempPath()) ('IIS-Discovery-'+[guid]::NewGuid().ToString('N')+'.txt')
+    $p=$null
+    try {
+        [IO.File]::WriteAllLines($file,$Addresses,[Text.Encoding]::ASCII)
+        $si=New-Object Diagnostics.ProcessStartInfo
+        $si.FileName=$Executable
+        # Input is validated numeric IPs. Host discovery only, no port scan or NSE.
+        $si.Arguments='-sn -n --max-retries 1 --max-parallelism '+$Throttle+' -iL "'+$file+'" -oX -'
+        $si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true
+        $p=[Diagnostics.Process]::Start($si)
+        $stdout=$p.StandardOutput.ReadToEndAsync();$stderr=$p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($TimeoutSeconds*1000)) {try {$p.Kill()} catch {};throw 'Nmap timed out; using built-in fallback if time remains.'}
+        if ($p.ExitCode -ne 0) {throw "Nmap exited with code $($p.ExitCode): $($stderr.Result)"}
+        $settings=New-Object Xml.XmlReaderSettings
+        $settings.DtdProcessing=[Xml.DtdProcessing]::Ignore;$settings.XmlResolver=$null
+        $reader=[Xml.XmlReader]::Create((New-Object IO.StringReader($stdout.Result)),$settings)
+        try {$xml=New-Object Xml.XmlDocument;$xml.XmlResolver=$null;$xml.Load($reader)} finally {$reader.Dispose()}
+        if ($xml.DocumentElement.Name -ne 'nmaprun' -or $xml.nmaprun.runstats.finished.exit -ne 'success') {throw 'Nmap did not return a complete success result'}
+        $items=@(foreach ($h in $xml.SelectNodes('/nmaprun/host[status/@state="up"]')) {
+            $ip=$h.SelectSingleNode('address[@addrtype="ipv4"]');$mac=$h.SelectSingleNode('address[@addrtype="mac"]')
+            if ($ip) {[pscustomobject]@{IPAddress=[string]$ip.addr;MACAddress=if ($mac) {[string]$mac.addr} else {''};Reason=[string]$h.status.reason}}
+        })
+        return [pscustomobject]@{Results=$items;Status='SUCCESS';Error=''}
+    } catch {return [pscustomobject]@{Results=@();Status='FAILED';Error=$_.Exception.Message}}
+    finally {if ($p) {if (-not $p.HasExited) {try {$p.Kill()} catch {}};$p.Dispose()};Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue}
+}
+function Invoke-NetworkInventory {
+    param([string[]]$Cidr,[int]$Throttle,[int]$ProbeTimeout,[int]$TimeBudget,[int]$MaxAddresses,[string[]]$DhcpServers,[string[]]$InventoryCsv,[object[]]$AuditDetails,[pscredential]$AdCredential)
+    $notes=New-Object 'System.Collections.Generic.List[string]'
+    $meta=[ordered]@{Status='RUNNING';StartedAt=(Get-Date -Format 'yyyy-MM-dd HH:mm');Controller=$env:COMPUTERNAME;Domain='';PartOfDomain=$null;Interfaces=@();Routes=@();Scopes=@();SkippedScopes=@();AddressCount=0;NmapStatus='NOT_CHECKED';NmapPath='';ProbeMethod='NOT_RUN';ProbeCoverage='NOT_RUN';NameCoverage='NOT_RUN';ADCatalogStatus='NOT_RUN';ADCatalogCount=0;DHCPStatus=@();InventoryStatus=@();Notes=@()}
+    $devices=@{};$allowed=@{};$scopes=@();$skipped=@()
+    function Add-NetworkEvidence([string]$IP,[string]$Source,[string]$Name='', [string]$Mac='', [string]$Live='OBSERVED_ONLY',[string]$NameSource='', [int]$Rank=0) {
+        try {$IP=Convert-DiscoveryIPv4Text (Convert-DiscoveryIPv4Number $IP)} catch {return}
+        if (-not $allowed.ContainsKey($IP)) {return}
+        if (-not $devices.ContainsKey($IP)) {
+            $devices[$IP]=[ordered]@{IPAddress=$IP;HostName='';FQDN='';NetBIOSName='';DNSAliases='';MACAddress='';OperatingSystem='';OSBuild='';OSSource='';DomainName='';DomainMembership='UNKNOWN';OnlineStatus='OBSERVED_ONLY';HostNameSource='';HostNameConfidence='UNKNOWN';DiscoverySources='';ADMatchStatus='AD_UNAVAILABLE';ADComputerName='';ADEnabled=$null;AuditStatus='NOT_AUDITED';_Sources=@();_Names=@();_Aliases=@();_MACs=@();_Rank=0}
+        }
+        $h=$devices[$IP];$h._Sources=@($h._Sources+$Source | Sort-Object -Unique)
+        if ($Live -eq 'RESPONDED') {$h.OnlineStatus='RESPONDED'}
+        if ($Mac -and $Mac -match '^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$' -and ($Mac -replace '[:-]','') -notmatch '^(0{12}|F{12})$') {
+            $h._MACs=@($h._MACs+($Mac.Replace('-',':').ToUpperInvariant()) | Sort-Object -Unique);$h.MACAddress=$h._MACs -join ', '
+        }
+        if (Test-DiscoveryName $Name) {
+            $Name=$Name.Trim().TrimEnd('.');$h._Names=@($h._Names+$Name | Sort-Object -Unique)
+            if ($NameSource -in @('NETBIOS','IMPORTED_NETBIOS')) {$h.NetBIOSName=$Name}
+            if ($Rank -gt $h._Rank) {
+                $h._Rank=$Rank;$h.HostName=$Name.Split('.')[0];$h.HostNameSource=$NameSource
+                $h.HostNameConfidence=if ($Rank -ge 90) {'HIGH'} elseif ($Rank -ge 50) {'MEDIUM'} else {'LOW'}
+                if ($Name.Contains('.')) {$h.FQDN=$Name} else {$h.FQDN=''}
+            } elseif (-not $h.FQDN -and $Name.Contains('.') -and $Name.Split('.')[0] -eq $h.HostName) {$h.FQDN=$Name}
+        }
+    }
+    function Add-NeighborEvidence {
+        try {
+            foreach ($n in @(Get-NetNeighbor -AddressFamily IPv4 -ErrorAction Stop)) {
+                if ([string]$n.State -in @('Reachable','Stale','Delay','Probe','Permanent') -and $n.LinkLayerAddress -match '^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$') {
+                    Add-NetworkEvidence ([string]$n.IPAddress) 'NEIGHBOR_CACHE' '' ([string]$n.LinkLayerAddress)
+                }
+            }
+        } catch {
+            try {
+                foreach ($line in (& arp.exe -a 2>$null)) {
+                    if ($line -match '^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+([0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5})\s+') {Add-NetworkEvidence $Matches[1] 'ARP_CACHE' '' $Matches[2]}
+                }
+            } catch {$notes.Add('Neighbor/ARP cache unavailable.')}
+        }
+    }
+    try {
+        # Discover infrastructure locally; never expand default routes or routed subnets automatically.
+        try {$cs=Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 15 -ErrorAction Stop;$meta.Domain=[string]$cs.Domain;$meta.PartOfDomain=[bool]$cs.PartOfDomain} catch {$notes.Add('Local domain information unavailable.')}
+        $adapters=@()
+        try {
+            $adapters=@(Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -OperationTimeoutSec 15 -ErrorAction Stop)
+            $meta.Interfaces=@($adapters | Select-Object Description,InterfaceIndex,MACAddress,IPAddress,IPSubnet,DefaultIPGateway,DNSServerSearchOrder,DHCPEnabled,DHCPServer)
+        } catch {$notes.Add("Adapter inventory unavailable: $($_.Exception.Message)")}
+        try {$meta.Routes=@(Get-NetRoute -AddressFamily IPv4 -ErrorAction Stop | Select-Object DestinationPrefix,NextHop,InterfaceIndex,RouteMetric)} catch {
+            try {$meta.Routes=@(Get-CimInstance Win32_IP4RouteTable -OperationTimeoutSec 15 -ErrorAction Stop | Select-Object Destination,Mask,NextHop,InterfaceIndex,Metric1)} catch {$notes.Add('Routing table unavailable.')}
+        }
+        $requested=@()
+        if ($Cidr.Count) {
+            foreach ($c in $Cidr) {$requested+=@(Get-DiscoveryRange $c)}
+        } else {
+            foreach ($a in $adapters) {
+                for ($i=0;$i -lt @($a.IPAddress).Count;$i++) {
+                    $ip=[string]$a.IPAddress[$i]
+                    if ($ip -notmatch '^\d{1,3}(?:\.\d{1,3}){3}$') {continue}
+                    try {
+                        $prefix=Get-DiscoveryPrefix ([string]$a.IPSubnet[$i])
+                        $range=Get-DiscoveryRange "$ip/$prefix"
+                        if ($range.Private -and $prefix -lt 32) {$requested+=@($range)}
+                        else {$skipped+=@("$($range.CIDR): not an automatic private subnet")}
+                    } catch {$skipped+=@("$ip : unsupported automatic subnet")}
+                }
+            }
+        }
+        foreach ($range in @($requested | Sort-Object CIDR -Unique)) {
+            if ($range.Count -gt $MaxAddresses) {
+                if ($Cidr.Count) {throw "Scope $($range.CIDR) exceeds DiscoveryMaxAddresses ($MaxAddresses)."}
+                $skipped+=@("$($range.CIDR): exceeds address limit; use a smaller explicit CIDR");continue
+            }
+            $new=New-Object 'System.Collections.Generic.List[string]'
+            for ($n=[uint64]$range.First;$n -le $range.Last;$n++) {
+                $ip=Convert-DiscoveryIPv4Text $n
+                if (-not $allowed.ContainsKey($ip)) {$new.Add($ip)}
+            }
+            if ($allowed.Count+$new.Count -gt $MaxAddresses) {
+                if ($Cidr.Count) {throw "Combined explicit scopes exceed DiscoveryMaxAddresses ($MaxAddresses)."}
+                $skipped+=@("$($range.CIDR): combined address limit");continue
+            }
+            foreach ($ip in $new) {$allowed[$ip]=$true}
+            $scopes+=@($range.CIDR)
+        }
+        $meta.Scopes=$scopes;$meta.SkippedScopes=$skipped;$meta.AddressCount=$allowed.Count
+        if (-not $allowed.Count) {throw 'No eligible IPv4 discovery scope. Specify an authorized DiscoveryCidr.'}
+        Write-Host "Network discovery scopes: $($scopes -join ', ') | $($allowed.Count) addresses" -ForegroundColor Cyan
+        $ips=@($allowed.Keys | Sort-Object {Convert-DiscoveryIPv4Number $_})
+        # Seed identities from existing audit sessions, without new logins.
+        foreach ($item in $AuditDetails) {
+            $d=$item.Data
+            if ($d.Overall -eq 'REMOTE_FAILED') {continue}
+            foreach ($ip in ([string]$d.IPAddress -split ',\s*')) {
+                Add-NetworkEvidence $ip 'AUDIT_RESULT' ([string]$d.ComputerName) '' 'OBSERVED_ONLY' 'AUTHENTICATED_AUDIT' 100
+                if ($devices.ContainsKey($ip)) {
+                    $h=$devices[$ip];$h.AuditStatus=if ($d.Overall -eq 'AUDIT_ERROR') {'AUDIT_INCOMPLETE'} else {'AUDIT_RESULT_AVAILABLE'}
+                    $h.OperatingSystem=[string]$d.OS;$h.OSBuild=[string]$d.Build;$h.OSSource='AUTHENTICATED_AUDIT';$h.DomainName=[string]$d.ComputerDomain
+                    if ($null -ne $d.PartOfDomain) {$h.DomainMembership=if ($d.PartOfDomain) {'DOMAIN_JOINED'} else {'NOT_DOMAIN_JOINED'}}
+                }
+            }
+        }
+        foreach ($a in $adapters) {foreach ($ip in @($a.IPAddress)) {
+            Add-NetworkEvidence $ip 'LOCAL_INTERFACE' $env:COMPUTERNAME ([string]$a.MACAddress) 'OBSERVED_ONLY' 'LOCAL_OS' 100
+            if ($devices.ContainsKey([string]$ip) -and $null -ne $meta.PartOfDomain) {$devices[[string]$ip].DomainName=$meta.Domain;$devices[[string]$ip].DomainMembership=if ($meta.PartOfDomain) {'DOMAIN_JOINED'} else {'NOT_DOMAIN_JOINED'}}
+        }}
+        Add-NeighborEvidence
+        # Optional authorized DHCP and exported management inventory; neither proves liveness.
+        foreach ($server in @($DhcpServers | Where-Object {$_} | Sort-Object -Unique)) {
+            $ds=[ordered]@{Server=$server;Status='SUCCESS';Count=0;Error=''}
+            try {
+                if (-not (Get-Command Get-DhcpServerv4Lease -ErrorAction SilentlyContinue)) {throw 'DhcpServer module unavailable'}
+                foreach ($scope in @(Get-DhcpServerv4Scope -ComputerName $server -ErrorAction Stop)) {
+                    $lo=Convert-DiscoveryIPv4Number ([string]$scope.StartRange);$hi=Convert-DiscoveryIPv4Number ([string]$scope.EndRange)
+                    $overlap=$false;foreach ($ip in $ips) {$num=Convert-DiscoveryIPv4Number $ip;if ($num -ge $lo -and $num -le $hi) {$overlap=$true;break}}
+                    if (-not $overlap) {continue}
+                    foreach ($lease in @(Get-DhcpServerv4Lease -ComputerName $server -ScopeId $scope.ScopeId -ErrorAction Stop)) {
+                        $ip=[string]$lease.IPAddress;if (-not $allowed.ContainsKey($ip)) {continue}
+                        if ([string]$lease.AddressState -notin @('Active','ActiveReservation')) {continue}
+                        Add-NetworkEvidence $ip 'DHCP_LEASE' ([string]$lease.HostName) ([string]$lease.ClientId) 'OBSERVED_ONLY' 'DHCP_LEASE' 40;$ds.Count++
+                    }
+                }
+            } catch {$ds.Status='PARTIAL_OR_FAILED';$ds.Error=$_.Exception.Message}
+            $meta.DHCPStatus+=@([pscustomobject]$ds)
+        }
+        foreach ($path in @($InventoryCsv | Where-Object {$_})) {
+            $is=[ordered]@{Path=$path;Status='SUCCESS';Count=0;Error=''}
+            try {
+                foreach ($entry in @(Import-Csv -LiteralPath $path -ErrorAction Stop)) {
+                    $ip=[string]$entry.IPAddress;if (-not $allowed.ContainsKey($ip)) {continue}
+                    $name=if ($entry.FQDN) {[string]$entry.FQDN} else {[string]$entry.HostName}
+                    Add-NetworkEvidence $ip 'IMPORTED_INVENTORY' $name ([string]$entry.MACAddress) 'OBSERVED_ONLY' 'IMPORTED_INVENTORY' 30
+                    if ($entry.NetBIOSName) {Add-NetworkEvidence $ip 'IMPORTED_INVENTORY' ([string]$entry.NetBIOSName) '' 'OBSERVED_ONLY' 'IMPORTED_NETBIOS' 25}
+                    $h=$devices[$ip];if (-not $h.OperatingSystem -and $entry.OperatingSystem) {$h.OperatingSystem=[string]$entry.OperatingSystem;$h.OSBuild=[string]$entry.OSBuild;$h.OSSource='IMPORTED_INVENTORY'}
+                    $is.Count++
+                }
+            } catch {$is.Status='PARTIAL_OR_FAILED';$is.Error=$_.Exception.Message}
+            $meta.InventoryStatus+=@([pscustomobject]$is)
+        }
+        $deadline=[datetime]::UtcNow.AddSeconds($TimeBudget)
+        $nmap=Get-Command nmap.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $nmapPath=if ($nmap) {$nmap.Source} else {''}
+        if (-not $nmapPath) {
+            foreach ($dir in @($env:ProgramFiles,([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) | Where-Object {$_} | Sort-Object -Unique)) {
+                $candidate=Join-Path $dir 'Nmap\nmap.exe';if (Test-Path -LiteralPath $candidate -PathType Leaf) {$nmapPath=$candidate;break}
+            }
+        }
+        $meta.NmapStatus='NOT_INSTALLED'
+        if ($nmapPath) {
+            $meta.NmapPath=$nmapPath
+            $nr=Invoke-NmapDiscovery $nmapPath $ips $Throttle ([int][math]::Max(10,[math]::Floor($TimeBudget*0.55)))
+            $meta.NmapStatus=$nr.Status
+            if ($nr.Status -eq 'SUCCESS') {
+                $meta.ProbeMethod='NMAP_HOST_DISCOVERY';$meta.ProbeCoverage='SUCCESS'
+                foreach ($h in $nr.Results) {Add-NetworkEvidence $h.IPAddress 'NMAP_HOST_DISCOVERY' '' $h.MACAddress 'RESPONDED'}
+            } else {$notes.Add("Nmap unavailable or failed: $($nr.Error)")}
+        }
+        if ($meta.NmapStatus -ne 'SUCCESS') {
+            $meta.ProbeMethod='BUILTIN_ICMP_TCP'
+            $probe={
+                param($ip,$ms)
+                $p=$null;$pt=$null;$connections=@();$sources=@()
+                try {
+                    try {$p=New-Object Net.NetworkInformation.Ping;$pt=$p.SendPingAsync([string]$ip,[int]$ms)} catch {}
+                    # Small fixed set of common ports, no banner collection or authentication.
+                    foreach ($port in @(22,80,443,445,3389,5985)) {
+                        $c=New-Object Net.Sockets.TcpClient
+                        try {$t=$c.ConnectAsync([string]$ip,[int]$port);$connections+=@([pscustomobject]@{Client=$c;Task=$t})} catch {$c.Dispose()}
+                    }
+                    $end=[datetime]::UtcNow.AddMilliseconds($ms)
+                    while ([datetime]::UtcNow -lt $end) {
+                        if (($null -eq $pt -or $pt.IsCompleted) -and -not @($connections | Where-Object {-not $_.Task.IsCompleted}).Count) {break}
+                        Start-Sleep -Milliseconds 20
+                    }
+                    if ($pt -and $pt.Status -eq 'RanToCompletion' -and $pt.Result.Status -eq 'Success') {$sources+=@('ICMP_REPLY')}
+                    foreach ($conn in $connections) {
+                        if ($conn.Task.Status -eq 'RanToCompletion') {$sources+=@('TCP_CONNECTED')}
+                        elseif ($conn.Task.IsFaulted) {$ex=$conn.Task.Exception.GetBaseException();if ($ex -is [Net.Sockets.SocketException] -and $ex.SocketErrorCode -eq 'ConnectionRefused') {$sources+=@('TCP_REFUSED')}}
+                    }
+                    [pscustomobject]@{IPAddress=$ip;Sources=@($sources | Sort-Object -Unique)}
+                } finally {foreach ($conn in $connections) {$conn.Client.Dispose()};if ($p) {$p.Dispose()}}
+            }
+            $probeDeadline=[datetime]::UtcNow.AddSeconds([math]::Max(1,($deadline-[datetime]::UtcNow).TotalSeconds*0.65))
+            $pr=Invoke-DiscoveryParallel $ips $probe $Throttle $ProbeTimeout $probeDeadline
+            $meta.ProbeCoverage=if ($pr.Complete) {'SUCCESS'} else {'PARTIAL'}
+            if (-not $pr.Complete) {$notes.Add("Built-in probe completed $($pr.Completed) of $($ips.Count) addresses; errors: $($pr.Errors).")}
+            foreach ($p in $pr.Results) {foreach ($source in $p.Sources) {Add-NetworkEvidence $p.IPAddress $source '' '' 'RESPONDED'}}
+        }
+        Add-NeighborEvidence
+        # Resolve names only for devices with evidence, not all addresses.
+        $nameProbe={
+            param($ip,$ms)
+            $name='';$aliases=@();$confirmed=$false;$netbios='';$nameTimeout=[math]::Max(500,$ms)
+            try {
+                $task=[Net.Dns]::GetHostEntryAsync([string]$ip)
+                if ($task.Wait([int]$nameTimeout) -and $task.Status -eq 'RanToCompletion') {
+                    $entry=$task.Result;$name=[string]$entry.HostName;$aliases=@($entry.Aliases)
+                    $confirmed=(@($entry.AddressList | ForEach-Object {$_.ToString()}) -contains $ip)
+                }
+            } catch {}
+            if (-not $name -or $name -eq $ip) {
+                $p=$null
+                try {
+                    $exe=Join-Path $env:windir 'System32\nbtstat.exe'
+                    if (Test-Path -LiteralPath $exe -PathType Leaf) {
+                        $si=New-Object Diagnostics.ProcessStartInfo;$si.FileName=$exe;$si.Arguments="-A $ip";$si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.RedirectStandardOutput=$true
+                        $p=[Diagnostics.Process]::Start($si);$stdout=$p.StandardOutput.ReadToEndAsync()
+                        if ($p.WaitForExit([int][math]::Max(1000,$nameTimeout))) {
+                            foreach ($line in ($stdout.Result -split "\r?\n")) {if ($line -match '^\s*(\S+)\s+<(00|20)>\s+UNIQUE\b') {$netbios=$Matches[1];break}}
+                        } else {try {$p.Kill()} catch {}}
+                    }
+                } catch {} finally {if ($p) {if (-not $p.HasExited) {try {$p.Kill()} catch {}};$p.Dispose()}}
+            }
+            [pscustomobject]@{IPAddress=$ip;Name=$name;Aliases=$aliases;ForwardMatch=$confirmed;NetBIOSName=$netbios}
+        }
+        $nameIPs=@($devices.Keys | Sort-Object {Convert-DiscoveryIPv4Number $_})
+        if ($nameIPs.Count -and [datetime]::UtcNow -lt $deadline) {
+            $names=Invoke-DiscoveryParallel $nameIPs $nameProbe $Throttle $ProbeTimeout $deadline
+            $meta.NameCoverage=if ($names.Complete) {'SUCCESS'} else {'PARTIAL'}
+            foreach ($item in $names.Results) {
+                if (Test-DiscoveryName $item.Name) {
+                    $rank=if ($item.ForwardMatch) {70} else {50}
+                    $src=if ($item.ForwardMatch) {'REVERSE_FORWARD_MATCH'} else {'SYSTEM_REVERSE_RESOLVER'}
+                    Add-NetworkEvidence $item.IPAddress $src $item.Name '' 'OBSERVED_ONLY' $src $rank
+                    $h=$devices[$item.IPAddress];$h._Aliases=@($item.Aliases | Where-Object {Test-DiscoveryName $_} | Sort-Object -Unique)
+                }
+                if (Test-DiscoveryName $item.NetBIOSName) {Add-NetworkEvidence $item.IPAddress 'NETBIOS' $item.NetBIOSName '' 'OBSERVED_ONLY' 'NETBIOS' 55}
+            }
+            if (-not $names.Complete) {$notes.Add("Name lookup completed $($names.Completed) of $($nameIPs.Count) devices.")}
+        } elseif ($nameIPs.Count) {$meta.NameCoverage='PARTIAL';$notes.Add('Time budget exhausted before name lookup.')}
+        else {$meta.NameCoverage='NO_HOSTS'}
+        # Compare with all current-domain computer objects, including disabled/workstations.
+        $fqdnIndex=@{};$shortIndex=@{}
+        try {
+            if (-not (Get-Command Get-ADComputer -ErrorAction SilentlyContinue)) {Import-Module ActiveDirectory -ErrorAction Stop}
+            $adArgs=@{Filter='*';Properties=@('DNSHostName','OperatingSystem','OperatingSystemVersion','Enabled');ResultSetSize=50001;ErrorAction='Stop'}
+            if ($AdCredential) {$adArgs.Credential=$AdCredential}
+            $catalog=@(Get-ADComputer @adArgs)
+            $meta.ADCatalogCount=$catalog.Count;$meta.ADCatalogStatus=if ($catalog.Count -ge 50001) {'PARTIAL'} else {'SUCCESS'}
+            foreach ($ad in $catalog) {
+                if ($ad.DNSHostName) {$k=([string]$ad.DNSHostName).TrimEnd('.');$fqdnIndex[$k]=@($fqdnIndex[$k] | Where-Object {$_})+@($ad)}
+                if ($ad.Name) {$k=[string]$ad.Name;$shortIndex[$k]=@($shortIndex[$k] | Where-Object {$_})+@($ad)}
+            }
+        } catch {$meta.ADCatalogStatus='UNAVAILABLE';$notes.Add("AD catalog unavailable: $($_.Exception.Message)")}
+        $auditNames=@{}
+        foreach ($item in $AuditDetails) {
+            foreach ($name in @([string]$item.Target,[string]$item.Data.ComputerName)) {if (Test-DiscoveryName $name) {$auditNames[$name.TrimEnd('.')]=[string]$item.Data.Overall}}
+        }
+        foreach ($h in $devices.Values) {
+            $match=Resolve-DiscoveryADMatch -Names $h._Names -FqdnIndex $fqdnIndex -ShortIndex $shortIndex -CatalogStatus $meta.ADCatalogStatus
+            $h.ADMatchStatus=$match.Status
+            if ($match.Record) {
+                $h.ADComputerName=[string]$match.Record.Name;$h.ADEnabled=[bool]$match.Record.Enabled
+                if (-not $h.OperatingSystem -and $match.Record.OperatingSystem) {$h.OperatingSystem=[string]$match.Record.OperatingSystem;$h.OSBuild=[string]$match.Record.OperatingSystemVersion;$h.OSSource='AD_RECORD_UNVERIFIED'}
+                # AD is a candidate, not an authenticated host or membership assertion.
+                if (-not $h.FQDN -and $match.Record.DNSHostName) {$h.FQDN=[string]$match.Record.DNSHostName}
+            }
+            if ($h.AuditStatus -eq 'NOT_AUDITED') {
+                foreach ($n in $h._Names) {if ($auditNames.ContainsKey($n)) {
+                    $h.AuditStatus=if ($auditNames[$n] -eq 'REMOTE_FAILED') {'AUDIT_ATTEMPT_FAILED_NAME_MATCH'} else {'AUDIT_NAME_MATCH_ONLY'};break
+                }}
+            }
+            $h.DNSAliases=@($h._Aliases | Where-Object {$_ -ne $h.FQDN} | Sort-Object -Unique) -join ', '
+            $h.DiscoverySources=$h._Sources -join '; '
+        }
+        $meta.Status=if ($meta.ProbeCoverage -eq 'SUCCESS' -and $meta.NameCoverage -in @('SUCCESS','NO_HOSTS') -and -not $skipped.Count) {'COMPLETED'} else {'PARTIAL'}
+    } catch {$meta.Status='PARTIAL_OR_FAILED';$notes.Add($_.Exception.Message)}
+    $meta.Notes=$notes.ToArray();$meta.CompletedAt=(Get-Date -Format 'yyyy-MM-dd HH:mm')
+    $output=@(foreach ($h in $devices.Values | Sort-Object {Convert-DiscoveryIPv4Number $_.IPAddress}) {
+        $h.DiscoverySources=$h._Sources -join '; '
+        $out=[ordered]@{};foreach ($key in $h.Keys) {if (-not $key.StartsWith('_')) {$out[$key]=$h[$key]}}
+        [pscustomobject]$out
+    })
+    [pscustomobject]@{Metadata=[pscustomobject]$meta;Hosts=$output}
+}
+
 $targets = @()
 if ($PSCmdlet.ParameterSetName -eq 'Local') { $targets = @($env:COMPUTERNAME) }
 elseif ($PSCmdlet.ParameterSetName -eq 'Names') { $targets = @($ComputerName | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique) }
@@ -744,6 +1145,16 @@ Write-Host "`nSummary:" -ForegroundColor Cyan
 $rows | Group-Object Overall | Select-Object Count,Name | Format-Table -AutoSize
 Write-Host "Reports saved to: $OutputDirectory" -ForegroundColor Cyan
 
+# Discovery is opt-in and does not change security audit targets or Overall.
+$networkInventory=[pscustomobject]@{Metadata=[pscustomobject]@{Status='NOT_RUN'};Hosts=@()}
+if ($NetworkDiscovery) {
+    $networkInventory=Invoke-NetworkInventory -Cidr $DiscoveryCidr -Throttle $DiscoveryThrottleLimit -ProbeTimeout $DiscoveryProbeTimeoutMs -TimeBudget $DiscoveryTimeoutSeconds -MaxAddresses $DiscoveryMaxAddresses -DhcpServers $DiscoveryDhcpServer -InventoryCsv $DiscoveryInventoryCsv -AuditDetails ($details.ToArray()) -AdCredential $Credential
+    $networkInventory.Hosts | Select-Object IPAddress,HostName,ADMatchStatus,AuditStatus,OnlineStatus,HostNameConfidence | Format-Table -AutoSize
+    if (@($networkInventory.Hosts).Count) {$networkInventory.Hosts | Export-Csv -Path (Join-Path $OutputDirectory 'NetworkDiscovery.csv') -NoTypeInformation -Encoding UTF8}
+    else {'IPAddress,HostName,FQDN,NetBIOSName,DNSAliases,MACAddress,OperatingSystem,OSBuild,OSSource,DomainName,DomainMembership,OnlineStatus,HostNameSource,HostNameConfidence,DiscoverySources,ADMatchStatus,ADComputerName,ADEnabled,AuditStatus' | Set-Content -Path (Join-Path $OutputDirectory 'NetworkDiscovery.csv') -Encoding UTF8}
+    ConvertTo-Json -InputObject $networkInventory -Depth 10 | Set-Content -Path (Join-Path $OutputDirectory 'NetworkDiscovery.json') -Encoding UTF8
+    Write-Host "Network discovery: $($networkInventory.Metadata.Status); $(@($networkInventory.Hosts).Count) observed devices." -ForegroundColor Cyan
+}
 # Final local reports. No remote upload, external scripts, or network dependencies.
 # Base64 embeds the exact JSON safely: hostile hostnames, event text and paths are data,
 # never interpreted as HTML/JS. Export includes ALL targets and all detailed evidence.
@@ -752,6 +1163,8 @@ $fullJson | Set-Content -Path (Join-Path $OutputDirectory 'Details.json') -Encod
 $summaryJson=ConvertTo-Json -InputObject ($rows.ToArray()) -Depth 5 -Compress
 $summaryB64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($summaryJson))
 $fullB64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($fullJson))
+$networkJson=ConvertTo-Json -InputObject $networkInventory -Depth 10 -Compress
+$networkB64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($networkJson))
 $runTime=(Get-Date).ToString('yyyy-MM-dd HH:mm',[Globalization.CultureInfo]::InvariantCulture)
 $controllerZone=[System.Net.WebUtility]::HtmlEncode([TimeZoneInfo]::Local.Id)
 $head=@'
@@ -780,6 +1193,7 @@ $script=@'
 const byId=id=>document.getElementById(id);
 function bytesFromBase64(id){return Uint8Array.from(atob(byId(id).textContent.trim()),c=>c.charCodeAt(0))}
 const data=JSON.parse(new TextDecoder("utf-8").decode(bytesFromBase64("summary-data")));
+const networkData=JSON.parse(new TextDecoder("utf-8").decode(bytesFromBase64("network-data")));
 const rows=Array.isArray(data)?data:[data];
 // Every exported summary field has a human-readable label, explanation and action.
 const fields={
@@ -1589,19 +2003,37 @@ function render(){
  for(const b of byId("metrics").querySelectorAll("button"))b.classList.toggle("active",b.dataset.filter===byId("status").value);
 }
 function download(name,content){const blob=new Blob([content],{type:"application/json;charset=utf-8"}),url=URL.createObjectURL(blob),a=el("a");a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)}
+function initDiscovery(){
+ if(!networkData.Metadata||networkData.Metadata.Status==="NOT_RUN")return;
+ const section=byId("discoverySection"),body=byId("discoveryRows"),head=byId("discoveryHead"),filter=byId("discoveryFilter"),query=byId("discoveryQuery");
+ section.hidden=false;
+ const meta=networkData.Metadata,devices=Array.isArray(networkData.Hosts)?networkData.Hosts:(networkData.Hosts?[networkData.Hosts]:[]);
+ byId("discoveryMeta").textContent=meta.Status+" | "+(meta.AddressCount||0)+" scoped addresses | "+devices.length+" observed devices | "+(meta.ProbeMethod||"")+" | AD: "+(meta.ADCatalogStatus||"");
+ byId("discoveryScope").textContent="Scopes: "+(meta.Scopes||[]).join(", ");
+ byId("discoveryDetails").textContent=JSON.stringify(meta,null,2);
+ const cols=["IPAddress","HostName","FQDN","NetBIOSName","MACAddress","ADMatchStatus","AuditStatus","OnlineStatus","HostNameConfidence","DiscoverySources"];
+ const tr=el("tr");for(const key of cols){tr.append(el("th",key))}tr.append(el("th","Details"));head.append(tr);
+ function draw(){
+  const q=query.value.trim().toLowerCase(),mode=filter.value;body.replaceChildren();
+  const matches=devices.filter(r=>(mode==="all"|| (mode==="unaudited"&&r.AuditStatus!=="AUDIT_RESULT_AVAILABLE") || (mode==="noad"&&r.ADMatchStatus==="NO_AD_MATCH") || (mode==="unresolved"&&!["AD_FQDN_MATCH","AD_SHORT_NAME_MATCH"].includes(r.ADMatchStatus)))&&(!q||Object.values(r).some(v=>v!==null&&String(v).toLowerCase().includes(q))));
+  const fragment=document.createDocumentFragment();for(const r of matches){const row=el("tr");for(const k of cols){const td=el("td",r[k]===null||r[k]===undefined||r[k]===""?"—":String(r[k]));if(["ADMatchStatus","AuditStatus","OnlineStatus","HostNameConfidence"].includes(k)){td.classList.add("long");}row.append(td)}const td=el("td"),d=el("details");d.append(el("summary","Show details"),el("pre",JSON.stringify(r,null,2)));td.append(d);row.append(td);fragment.append(row)}body.append(fragment);
+  byId("discoveryCount").textContent=matches.length+" of "+devices.length+" observed devices";
+ }
+ filter.onchange=draw;query.oninput=draw;byId("downloadDiscovery").onclick=()=>download("NetworkDiscovery.json",bytesFromBase64("network-data"));draw();
+}
 function init(){
  const status=byId("status"),metrics=byId("metrics");const counts=new Map();for(const r of rows){const key=r.Overall||"UNKNOWN";counts.set(key,(counts.get(key)||0)+1)}
  const total=el("button",undefined,"metric");total.dataset.filter="";total.append(el("strong",String(rows.length)),el("span","All targets"));total.onclick=()=>{status.value="";render()};metrics.append(total);
  for(const [key,n] of [...counts].sort((a,b)=>a[0].localeCompare(b[0]))){const option=el("option",key);option.value=key;status.append(option);const b=el("button",undefined,"metric");b.dataset.filter=key;b.append(el("strong",String(n)),el("span",key));b.title=stateInfo("Overall",key)[0];b.onclick=()=>{status.value=key;render()};metrics.append(b)}
  byId("query").addEventListener("input",render);status.addEventListener("change",render);byId("resetCols").onclick=()=>setVisible(defaults);byId("allCols").onclick=()=>setVisible(order);byId("downloadFull").onclick=()=>download("Details.json",bytesFromBase64("full-data"));byId("downloadFiltered").onclick=()=>download("Servers-filtered.json",JSON.stringify(selectedRows,null,2));byId("closeHelp").onclick=()=>{const d=byId("helpDialog");if(typeof d.close==="function")d.close();else d.removeAttribute("open")};
  byId("helpLang").onclick=toggleHelpLanguage;byId("helpLangTop").onclick=toggleHelpLanguage;
- renderColumns();render();
+ renderColumns();render();initDiscovery();
 }
 init();
 </script>
 '@
 $body=@"
-<div class="top"><div><h1>IIS Security Auditor v2.4.1</h1><p class="meta">Baseline: 2026-12-16 &nbsp; | &nbsp; Report: $runTime &nbsp; | &nbsp; Controller time zone: $controllerZone</p><p class="meta">Displayed target timestamps use each server's local Windows time (YYYY-MM-DD HH:mm).</p></div><div class="toolbar"><button id="helpLangTop" type="button" aria-pressed="false">Help: فارسی</button><button id="downloadFull" class="primary" type="button">Download full JSON</button><button id="downloadFiltered" type="button">Download filtered JSON</button></div></div>
+<div class="top"><div><h1>IIS Security Auditor v2.5</h1><p class="meta">Baseline: 2026-12-16 &nbsp; | &nbsp; Report: $runTime &nbsp; | &nbsp; Controller time zone: $controllerZone</p><p class="meta">Displayed target timestamps use each server's local Windows time (YYYY-MM-DD HH:mm).</p></div><div class="toolbar"><button id="helpLangTop" type="button" aria-pressed="false">Help: فارسی</button><button id="downloadFull" class="primary" type="button">Download full JSON</button><button id="downloadFiltered" type="button">Download filtered JSON</button></div></div>
 <div class="cards" id="metrics"></div>
 <section class="panel"><h2>Server audit results</h2>
 <div class="toolbar"><input id="query" class="search" aria-label="Search all fields" placeholder="Search all fields, servers, CVEs, notes"><select id="status" aria-label="Filter by overall status"><option value="">All statuses</option></select></div>
@@ -1610,6 +2042,11 @@ $body=@"
 <div id="servers"><table aria-label="Server audit results"><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
 <noscript><p>JavaScript is required for this offline dashboard. Open Servers.csv or Details.json for the same data.</p></noscript>
 </section>
+<section class="panel" id="discoverySection" hidden><div class="top"><div><h2>Network discovery — devices and audit coverage</h2><p class="meta" id="discoveryMeta"></p><p class="meta" id="discoveryScope"></p></div><button id="downloadDiscovery" type="button">Download discovery JSON</button></div>
+<p class="notice">Discovery is not a security audit. An AD name match is not proof of domain membership; no match is not proof of workgroup membership. A device observed only in a cache or lease may be offline. Nonresponding addresses are not listed as offline.</p>
+<div class="toolbar"><input id="discoveryQuery" class="search" aria-label="Search discovered devices" placeholder="Search IP, host name or evidence"><select id="discoveryFilter" aria-label="Discovery filter"><option value="unaudited">Not fully audited</option><option value="noad">No AD match</option><option value="unresolved">No AD match / unresolved identity</option><option value="all">All observed devices</option></select></div>
+<p class="count" id="discoveryCount"></p><div style="overflow:auto;max-height:65vh"><table aria-label="Network discovery"><thead id="discoveryHead"></thead><tbody id="discoveryRows"></tbody></table></div>
+<details><summary>Discovery scope, sources and limitations</summary><p dir="rtl" lang="fa">این بخش تجهیزات مشاهده‌شده در شبکه را نشان می‌دهد، نه نتیجه ممیزی امنیتی آن‌ها. نبود نام در AD به معنی عضو نبودن دستگاه در دامین نیست. اگر دستگاه ممیزی نشده باشد، برای بررسی آن باید جداگانه با دسترسی مجاز اقدام کنید. پاسخ ندادن به Ping نیز به معنی خاموش بودن نیست.</p><pre id="discoveryDetails" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto"></pre></details></section>
 <details class="panel notice"><summary>How to interpret this report and its limitations</summary>
 <p>Patch evidence is not proof of no compromise: verify incident evidence separately. Unknown CVE baselines remain REVIEW; verify OS applicability against official guidance. WUA reflects the configured update source (including WSUS approvals). Blank PendingReboot means incomplete evidence, not False. Target times are displayed in local Windows time to the minute; exact UTC values remain available in optional columns and JSON. Date-only QFE evidence has no inferred time. Worker versions describe backing files, not memory integrity.</p>
 <p>The full JSON includes all targets and detailed findings, files, apps, workers and missing updates. Filtered JSON includes complete summary records for the currently matching targets, irrespective of visible columns. Protect reports as confidential infrastructure data.</p>
@@ -1617,7 +2054,8 @@ $body=@"
 <dialog id="helpDialog" aria-labelledby="helpTitle"><div class="toolbar" style="justify-content:flex-end"><button id="helpLang" type="button" aria-pressed="false">Help: فارسی</button><button id="closeHelp" type="button">Close</button></div><h2 id="helpTitle"></h2><p id="helpDescription"></p><p class="label">Recommended action</p><p id="helpAction"></p><div id="helpStateBlock" hidden><hr><p class="label">Observed status / value</p><p class="value" id="helpValue"></p><p id="helpMeaning"></p><p class="label">What to do</p><p id="helpNext"></p></div></dialog>
 <script id="summary-data" type="application/octet-stream">$summaryB64</script>
 <script id="full-data" type="application/octet-stream">$fullB64</script>
+<script id="network-data" type="application/octet-stream">$networkB64</script>
 $script
 "@
-ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.4.1' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
+ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.5' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
 if ($OpenReport) {Invoke-Item (Join-Path $OutputDirectory 'Report.html')}
