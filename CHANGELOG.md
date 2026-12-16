@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.6 — 2026-12-16
+
+### Added
+- Optional DiscoveryOSDetection: scoped Nmap OS fingerprinting for responsive, unverified devices, with bounded targets and time, no new logins.
+- DiscoveryWindowsOnly: initial Windows-only HTML and console filter; full discovery CSV/JSON remain unfiltered.
+- OS-family classification, evidence source, confidence, conflict and fingerprint candidates; weak/conflicting results remain Unknown.
+- Bilingual OS help, recommended official Nmap/Npcap download links in Quick Start, updated guides and synthetic tests.
+
+### Limitations
+- Active OS fingerprinting requires installed Nmap and suitable privileges/Npcap. Results are estimates, not verified OS builds. Live Windows/network/browser testing remains necessary.
+
+
 ## 2.5 — 2026-12-16
 
 ### Added
