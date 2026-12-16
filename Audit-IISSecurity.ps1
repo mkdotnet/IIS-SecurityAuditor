@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  Version 2.2 | Windows patch and IIS security audit, baseline 2026-12-16.
+  Version 2.3 | Windows patch and IIS security audit, baseline 2026-12-16.
   No OS allowlist for inventory/WUA. Unknown CVE baselines remain REVIEW.
   Requires Windows PowerShell 5.1 or compatible Windows host.
   References: https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update
@@ -57,6 +57,11 @@ $worker = {
         }
         return $Time.ToUniversalTime()
     }
+    # Presentation only: keep full UTC evidence for comparisons and machine consumers.
+    function Format-LocalEvidenceTime([datetime]$Time,[bool]$UnspecifiedIsUtc=$false) {
+        $utc=Convert-EvidenceUtc $Time $UnspecifiedIsUtc
+        return $utc.ToLocalTime().ToString('yyyy-MM-dd HH:mm',[Globalization.CultureInfo]::InvariantCulture)
+    }
     function Get-DotNetParentKB([int]$Build,[string]$ComponentKB) {
         switch ($Build) {
             20348 { if ($ComponentKB -in @('KB5137287','KB5137284')) {return 'KB5139776'} }
@@ -103,7 +108,7 @@ $worker = {
         }
         $latest=$candidate | Sort-Object TimeUtc -Descending | Select-Object -First 1
         if ($latest) {
-            $out.TimeUtc=$latest.TimeUtc; $out.InstalledAt=$latest.TimeUtc.ToString('o')
+            $out.TimeUtc=$latest.TimeUtc; $out.InstalledAt=Format-LocalEvidenceTime $latest.TimeUtc $true
             $out.Source=$latest.Source; $out.MatchedKB=$latest.MatchedKB; $out.Precision='EXACT'
             $out.Status=if ($latest.TimeUtc -gt (Convert-EvidenceUtc $Boot $false)) {'RESTART_REQUIRED'} else {'VERIFIED'}
         } elseif ($qDate) {
@@ -190,15 +195,15 @@ $worker = {
         return [pscustomobject]$out
     }
     $r = [ordered]@{
-        ComputerName=$env:COMPUTERNAME; ScanTimeUtc=[datetime]::UtcNow.ToString('o'); BaselineDate='2026-12-16';
+        ComputerName=$env:COMPUTERNAME; ScanTimeUtc=[datetime]::UtcNow.ToString('o'); ScanTimeLocal=(Format-LocalEvidenceTime ([datetime]::Now)); TimeZone=[TimeZoneInfo]::Local.Id; TimeZoneOffset=[datetimeoffset]::Now.ToString('zzz'); BaselineDate='2026-12-16';
         OS=''; Edition=''; Build=''; RequiredBuild=''; IIS='UNKNOWN'; Framework='UNKNOWN'; Release=$null; DotNetVersion='';
         SystemWeb64=''; SystemWeb32=''; WindowsKB=''; WindowsKBEvidence=''; WindowsStatus='UNKNOWN';
-        DotNetKB=''; DotNetKBEvidence=''; DotNetStatus='UNKNOWN'; LastBoot=''; PendingReboot=$null;
-        CVE142748='UNKNOWN'; CVE105519='UNKNOWN'; CVE145705='UNKNOWN'; Net35='UNKNOWN'; Net35Status='UNKNOWN'; FileStatus='UNKNOWN'; WorkerStatus='NOT_CHECKED'; ConfigStatus='NOT_CHECKED'; HuntStatus='NOT_RUN'; FindingsCount=0;
-        WuaRebootStatus='NOT_CHECKED'; WuaRebootSource=''; LocalWuaCleanup='NOT_REQUESTED'; RebootEvidenceCoverage='UNAVAILABLE';
+        DotNetKB=''; DotNetKBEvidence=''; DotNetStatus='UNKNOWN'; LastBoot=''; LastBootUtc=''; PendingReboot=$null;
+        CVE142748='UNKNOWN'; CVE105519='UNKNOWN'; CVE145705='UNKNOWN'; Net35='UNKNOWN'; Net35Status='UNKNOWN'; FileStatus='UNKNOWN'; WorkerStatus='NOT_CHECKED'; ConfigStatus='NOT_CHECKED'; HuntStatus='NOT_RUN'; FindingsCount=0; HighFindingsCount=0;
+        WuaRebootStatus='NOT_CHECKED'; WuaRebootSource=''; WuaDirectStatus='NOT_CHECKED'; WuaDirectError=''; LocalWuaCleanup='NOT_REQUESTED'; RebootEvidenceCoverage='UNAVAILABLE';
         CBSRebootPending=$null; WindowsUpdateRebootRequired=$null; PendingFileRenameOperations=$null; CBSPackagesPending=$null;
         SecurityPatchRestartStatus='UNVERIFIED'; GeneralRebootStatus='UNVERIFIED'; WorkerRestartStatus='NOT_CHECKED';
-        WindowsPatchInstalledAt=''; DotNetPatchInstalledAt=''; DotNetParentKB=''; DotNetComponentKB=''; InstallEvidenceSource='';
+        WindowsPatchInstalledAt=''; DotNetPatchInstalledAt=''; WindowsPatchInstalledAtUtc=''; DotNetPatchInstalledAtUtc=''; DotNetParentKB=''; DotNetComponentKB=''; InstallEvidenceSource='';
         WindowsPatchTimePrecision='UNKNOWN'; DotNetPatchTimePrecision='UNKNOWN'; WuaHistoryStatus='NOT_CHECKED'; SystemEventStatus='NOT_CHECKED'; OperationalEventStatus='NOT_CHECKED'; CBSInventoryStatus='NOT_CHECKED';
         RestartStatus='UNVERIFIED'; InstallEvidence=''; UpdateAssessment='NOT_RUN'; RebootEvidence=''; UpdateSource=''; WSUS=''; ScanStatus='NOT_RUN'; MissingSecurity=$null;
         MissingSoftware=$null; HiddenSecurity=$null; Overall='REVIEW'; Notes=''; MissingUpdates=@(); Files=@(); Apps=@(); Workers=@(); Findings=@()
@@ -208,7 +213,7 @@ $worker = {
         $cim = Get-CimInstance Win32_OperatingSystem
         $r.OS = $cim.Caption; $r.Edition = $os.EditionID
         $b = [int]$os.CurrentBuild; $u = [int]$os.UBR; $isServer = ($cim.ProductType -ne 1); $hasUBR = ($null -ne $os.UBR)
-        $r.Build = "$b.$u"; $r.LastBoot = $cim.LastBootUpTime.ToString('o')
+        $r.Build = "$b.$u"; $r.LastBoot = Format-LocalEvidenceTime $cim.LastBootUpTime; $r.LastBootUtc=(Convert-EvidenceUtc $cim.LastBootUpTime $false).ToString('o')
         try {
             $feature = Get-WindowsFeature Web-Server -ErrorAction Stop
             if (-not $feature) {throw 'IIS feature inventory unavailable'}
@@ -368,15 +373,25 @@ $worker = {
         } catch {
             if (Test-AccessDenied $_.Exception) {
                 $r.WuaRebootStatus=if ($IsRemote) {'UNAVAILABLE_REMOTE'} else {'ACCESS_DENIED'}
-                $notes.Add("WUA reboot flag: $($r.WuaRebootStatus) (0x80070005); independent evidence retained.")
-            } else {$r.WuaRebootStatus='ERROR';$notes.Add("WUA reboot flag: $($_.Exception.Message)")}
+                $r.WuaDirectError="0x80070005 (access denied)"
+            } else {$r.WuaRebootStatus='ERROR';$r.WuaDirectError=$_.Exception.Message}
         }
+        $r.WuaDirectStatus=$r.WuaRebootStatus
         if ($UseLocalWuaCollector) {$r.LocalWuaCleanup='NOT_NEEDED'}
         if ($UseLocalWuaCollector -and $IsRemote -and $r.WuaRebootStatus -notin @('REQUIRED','NOT_REQUIRED')) {
             $probe=Invoke-LocalWuaRebootProbe
             $r.WuaRebootStatus=$probe.Status; $r.WuaRebootSource='LOCAL_SYSTEM_TASK'; $r.LocalWuaCleanup=$probe.Cleanup
             if ($probe.Detail) {$notes.Add("Local WUA collector: $($probe.Detail)")}
             if ($probe.Cleanup -eq 'FAILED') {Add-Finding 'Coverage' 'High' 'Local WUA collector' 'Temporary task cleanup failed; review Notes and remove the named task.'}
+        }
+        if ($r.WuaRebootStatus -notin @('REQUIRED','NOT_REQUIRED')) {
+            if ($r.WuaRebootSource -eq 'LOCAL_SYSTEM_TASK') {
+                $notes.Add("WUA reboot flag: local probe $($r.WuaRebootStatus). Direct probe: $($r.WuaDirectStatus); independent evidence retained.")
+            } elseif ($r.WuaRebootStatus -eq 'UNAVAILABLE_REMOTE') {
+                $notes.Add('WUA reboot flag unavailable over WinRM. Registry and installation evidence retained; use -LocalWuaCollector or local execution if needed.')
+            } else {
+                $notes.Add("WUA reboot flag: $($r.WuaRebootStatus). See WuaDirectError.")
+            }
         }
         if ($r.WuaRebootStatus -eq 'REQUIRED') {$general.Add('WUA')}
         $flags=@(foreach ($key in @('CBSRebootPending','WindowsUpdateRebootRequired','PendingFileRenameOperations','CBSPackagesPending')) {
@@ -418,6 +433,8 @@ $worker = {
             } catch {$r.CBSInventoryStatus='UNAVAILABLE';$notes.Add("CBS installation chronology: $($_.Exception.Message)")}
         }
         $r.WindowsPatchInstalledAt=$winChron.InstalledAt; $r.DotNetPatchInstalledAt=$netChron.InstalledAt
+        if ($winChron.TimeUtc) {$r.WindowsPatchInstalledAtUtc=$winChron.TimeUtc.ToString('o')}
+        if ($netChron.TimeUtc) {$r.DotNetPatchInstalledAtUtc=$netChron.TimeUtc.ToString('o')}
         $r.WindowsPatchTimePrecision=$winChron.Precision; $r.DotNetPatchTimePrecision=$netChron.Precision
         $installEvidence=@(); $sources=@(); $dates=@()
         foreach ($ch in @($winChron,$netChron)) {
@@ -495,14 +512,14 @@ $worker = {
                     $started=$proc.StartTime
                     if ($patchTime -and $started -lt $patchTime) {$workerRestart.Add("w3wp PID $($proc.Id) predates patch history");$reboot.Add("w3wp PID $($proc.Id) predates patch history")}
                     $mods=@($proc.Modules | Where-Object {$_.ModuleName -match '^(clr|mscorwks|System\.Web)(\.ni)?\.dll$'})
-                    if (-not $mods.Count) { $workers.Add([pscustomobject]@{PID=$proc.Id;Pool=$pools[[int]$proc.Id];Started=$started.ToString('o');Module='NONE_OBSERVED';Path='';FileVersion='';Status='NOT_OBSERVED'}) }
+                    if (-not $mods.Count) { $workers.Add([pscustomobject]@{PID=$proc.Id;Pool=$pools[[int]$proc.Id];Started=(Format-LocalEvidenceTime $started);StartedUtc=(Convert-EvidenceUtc $started $false).ToString('o');Module='NONE_OBSERVED';Path='';FileVersion='';Status='NOT_OBSERVED'}) }
                     foreach ($mod in $mods) {
                         $v=[string]$mod.FileVersionInfo.FileVersion; $state='OBSERVED'
                         # FileVersionInfo describes module backing file, not byte-for-byte in-memory image.
                         if ($mod.ModuleName -match '^System\.Web(\.ni)?\.dll$') {
                             try {$mv=Get-NumericVersion (Get-Item -LiteralPath $mod.FileName -ErrorAction Stop); $floor=if ($mv.Major -eq 2) {$min2} else {$min4}; if ($floor -and $mv -lt $floor) {$state='BELOW_BASELINE'; Add-Finding 'Runtime' 'High' "$($proc.Id)" 'Loaded System.Web module backing file below baseline.'} } catch {$state='UNVERIFIED';$r.WorkerStatus='PARTIAL'}
                         }
-                        $workers.Add([pscustomobject]@{PID=$proc.Id;Pool=$pools[[int]$proc.Id];Started=$started.ToString('o');Module=$mod.ModuleName;Path=$mod.FileName;FileVersion=$v;Status=$state})
+                        $workers.Add([pscustomobject]@{PID=$proc.Id;Pool=$pools[[int]$proc.Id];Started=(Format-LocalEvidenceTime $started);StartedUtc=(Convert-EvidenceUtc $started $false).ToString('o');Module=$mod.ModuleName;Path=$mod.FileName;FileVersion=$v;Status=$state})
                     }
                 } catch { $r.WorkerStatus='PARTIAL'; Add-Finding 'Coverage' 'Review' "$($proc.Id)" 'Worker module enumeration failed (access, process exit or bitness).'}
             }
@@ -553,7 +570,7 @@ $worker = {
                         [xml]$ex=$e.ToXml(); $ed=@{}; foreach ($node in $ex.Event.EventData.Data) {$ed[[string]$node.Name]=[string]$node.'#text'}
                         $parent=if ($log.ID -eq 1) {$ed.ParentImage} else {$ed.ParentProcessName}
                         $image=if ($log.ID -eq 1) {$ed.Image} else {$ed.NewProcessName}
-                        if ($parent -match '(?i)\\w3wp\.exe$' -and $image -match '(?i)\\(cmd|powershell|pwsh|wscript|cscript|rundll32|mshta|certutil|whoami|net|net1)\.exe$') {Add-Finding 'ThreatHunt' 'High' "$($log.Name) record $($e.RecordId)" "$($e.TimeCreated.ToString('o')) IIS child process: $([IO.Path]::GetFileName($image)); investigate legitimacy."}
+                        if ($parent -match '(?i)\\w3wp\.exe$' -and $image -match '(?i)\\(cmd|powershell|pwsh|wscript|cscript|rundll32|mshta|certutil|whoami|net|net1)\.exe$') {Add-Finding 'ThreatHunt' 'High' "$($log.Name) record $($e.RecordId)" "$(Format-LocalEvidenceTime $e.TimeCreated) IIS child process: $([IO.Path]::GetFileName($image)); investigate legitimacy."}
                     }
                 } catch {if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') {$r.HuntStatus='PARTIAL';$notes.Add("Hunt log $($log.Name) unavailable or unreadable.")} else {$notes.Add("No matching process events in $($log.Name); audit coverage not guaranteed.");$r.HuntStatus='PARTIAL'}}
             }
@@ -573,7 +590,7 @@ $worker = {
                         if ($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) {continue}
                         if ($fi.PSIsContainer) {$queue.Enqueue($fi.FullName);continue}
                         if ($fi.LastWriteTime -ge $since -and $fi.Extension -match '^(\.aspx|\.ashx|\.asmx|\.ascx|\.asp|\.cshtml|\.dll|\.exe|\.ps1|\.bat|\.cmd|\.vbs)$') {
-                            Add-Finding 'RecentWebFile' 'Review' $fi.FullName "Modified $($fi.LastWriteTime.ToString('o')); compare with approved deployment. Not an IOC by itself."
+                            Add-Finding 'RecentWebFile' 'Review' $fi.FullName "Modified $(Format-LocalEvidenceTime $fi.LastWriteTime); compare with approved deployment. Not an IOC by itself."
                             $fileFindings++
                         }
                     }
@@ -625,7 +642,7 @@ $worker = {
         else { $r.Overall='PASS_CONFIGURED_SOURCE' }
         if ($r.IIS -eq 'NOT_INSTALLED') { $notes.Add('IIS role not installed; retained for inventory coverage.') }
     } catch { $r.Overall='AUDIT_ERROR'; $notes.Add($_.Exception.Message) }
-    $r.Notes = $notes -join ' | '; $r.MissingUpdates = @($missing.ToArray()); $r.Files=@($files.ToArray()); $r.Apps=@($apps.ToArray()); $r.Workers=@($workers.ToArray()); $r.Findings=@($findings.ToArray()); $r.FindingsCount=$findings.Count
+    $r.Notes = $notes -join ' | '; $r.MissingUpdates = @($missing.ToArray()); $r.Files=@($files.ToArray()); $r.Apps=@($apps.ToArray()); $r.Workers=@($workers.ToArray()); $r.Findings=@($findings.ToArray()); $r.FindingsCount=$findings.Count; $r.HighFindingsCount=@($findings | Where-Object Severity -eq 'High').Count
     [pscustomobject]$r
 }
 
@@ -654,7 +671,7 @@ function Add-Result($target,$data,$failure) {
     $details.Add([pscustomobject]@{Target=$target;Data=$data})
     foreach ($n in @('Files','Apps','Workers','Findings')) {foreach ($item in @($data.$n)) {if ($null -ne $item) {$extra[$n].Add(($item | Select-Object -Property (@(@{n='Target';e={$target}})+@($item.PSObject.Properties.Name | Where-Object {$_ -notin @('PSComputerName','RunspaceId','PSShowComputerName')}))))}}}
     foreach ($u in @($data.MissingUpdates)) { if ($null -ne $u) { $updates.Add(($u | Select-Object @{n='Target';e={$target}},ComputerName,KB,Title,Severity,SecurityOrCritical,Hidden,Categories,UpdateId)) } }
-    $fields = @('ComputerName','ScanTimeUtc','BaselineDate','OS','Edition','Build','RequiredBuild','IIS','Framework','Release','DotNetVersion','SystemWeb64','SystemWeb32','WindowsKB','WindowsKBEvidence','WindowsStatus','DotNetKB','DotNetKBEvidence','DotNetStatus','LastBoot','PendingReboot','RestartStatus','SecurityPatchRestartStatus','GeneralRebootStatus','WorkerRestartStatus','WuaRebootStatus','WuaRebootSource','LocalWuaCleanup','RebootEvidenceCoverage','CBSRebootPending','WindowsUpdateRebootRequired','PendingFileRenameOperations','CBSPackagesPending','WindowsPatchInstalledAt','DotNetPatchInstalledAt','DotNetParentKB','DotNetComponentKB','WindowsPatchTimePrecision','DotNetPatchTimePrecision','InstallEvidenceSource','WuaHistoryStatus','SystemEventStatus','OperationalEventStatus','CBSInventoryStatus','InstallEvidence','RebootEvidence','UpdateAssessment','CVE142748','CVE105519','CVE145705','Net35','Net35Status','FileStatus','WorkerStatus','ConfigStatus','HuntStatus','FindingsCount','UpdateSource','WSUS','ScanStatus','MissingSecurity','MissingSoftware','HiddenSecurity','Overall','Notes')
+    $fields = @('ComputerName','ScanTimeLocal','TimeZone','TimeZoneOffset','ScanTimeUtc','BaselineDate','OS','Edition','Build','RequiredBuild','IIS','Framework','Release','DotNetVersion','SystemWeb64','SystemWeb32','WindowsKB','WindowsKBEvidence','WindowsStatus','DotNetKB','DotNetKBEvidence','DotNetStatus','LastBoot','LastBootUtc','PendingReboot','RestartStatus','SecurityPatchRestartStatus','GeneralRebootStatus','WorkerRestartStatus','WuaRebootStatus','WuaRebootSource','WuaDirectStatus','WuaDirectError','LocalWuaCleanup','RebootEvidenceCoverage','CBSRebootPending','WindowsUpdateRebootRequired','PendingFileRenameOperations','CBSPackagesPending','WindowsPatchInstalledAt','DotNetPatchInstalledAt','WindowsPatchInstalledAtUtc','DotNetPatchInstalledAtUtc','DotNetParentKB','DotNetComponentKB','WindowsPatchTimePrecision','DotNetPatchTimePrecision','InstallEvidenceSource','WuaHistoryStatus','SystemEventStatus','OperationalEventStatus','CBSInventoryStatus','InstallEvidence','RebootEvidence','UpdateAssessment','CVE142748','CVE105519','CVE145705','Net35','Net35Status','FileStatus','WorkerStatus','ConfigStatus','HuntStatus','FindingsCount','HighFindingsCount','UpdateSource','WSUS','ScanStatus','MissingSecurity','MissingSoftware','HiddenSecurity','Overall','Notes')
     $rows.Add(($data | Select-Object -Property (@(@{n='Target';e={$target}}) + $fields)))
 }
 function Save-Reports {
@@ -662,7 +679,7 @@ function Save-Reports {
     $upPath = Join-Path $OutputDirectory 'MissingUpdates.csv'
     if ($updates.Count) { $updates.ToArray() | Export-Csv -Path $upPath -NoTypeInformation -Encoding UTF8 }
     else { '"Target","ComputerName","KB","Title","Severity","SecurityOrCritical","Hidden","Categories","UpdateId"' | Set-Content -Path $upPath -Encoding UTF8 }
-    $headers=@{Files='Target,Path,Version,Family,Minimum,Status';Apps='Target,Site,Application,Pool,CLR,Enable32Bit,TargetFramework,CompilationTarget,Debug,UrlLinePragmas,Authentication,StaticMachineKey,LocalLegacyPath,PhysicalPath,MaxRequestKB,ExecutionTimeout';Workers='Target,PID,Pool,Started,Module,Path,FileVersion,Status';Findings='Target,Kind,Severity,Location,Detail'}
+    $headers=@{Files='Target,Path,Version,Family,Minimum,Status';Apps='Target,Site,Application,Pool,CLR,Enable32Bit,TargetFramework,CompilationTarget,Debug,UrlLinePragmas,Authentication,StaticMachineKey,LocalLegacyPath,PhysicalPath,MaxRequestKB,ExecutionTimeout';Workers='Target,PID,Pool,Started,StartedUtc,Module,Path,FileVersion,Status';Findings='Target,Kind,Severity,Location,Detail'}
     foreach ($n in $extra.Keys) {
         $path=Join-Path $OutputDirectory "$n.csv"
         if ($extra[$n].Count) {$extra[$n].ToArray() | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8}
@@ -705,38 +722,261 @@ $rows | Group-Object Overall | Select-Object Count,Name | Format-Table -AutoSize
 Write-Host "Reports saved to: $OutputDirectory" -ForegroundColor Cyan
 
 # Final local reports. No remote upload, external scripts, or network dependencies.
-ConvertTo-Json -InputObject ($details.ToArray()) -Depth 10 | Set-Content -Path (Join-Path $OutputDirectory 'Details.json') -Encoding UTF8
-$columns=@('Target','Overall','IIS','OS','Build','Framework','CVE142748','CVE105519','CVE145705','PendingReboot','RebootEvidence','SecurityPatchRestartStatus','GeneralRebootStatus','WuaRebootStatus','RebootEvidenceCoverage','WorkerRestartStatus','WindowsPatchInstalledAt','DotNetPatchInstalledAt','InstallEvidenceSource','ConfigStatus','WorkerStatus','ScanStatus','UpdateAssessment','MissingSecurity','FindingsCount','Notes')
-$main=@($rows | Select-Object $columns | ConvertTo-Html -Fragment) -join "`n"
-$stats=@($rows | Group-Object Overall | Select-Object Name,Count | ConvertTo-Html -Fragment) -join "`n"
+# Base64 embeds the exact JSON safely: hostile hostnames, event text and paths are data,
+# never interpreted as HTML/JS. Export includes ALL targets and all detailed evidence.
+$fullJson=ConvertTo-Json -InputObject ($details.ToArray()) -Depth 10
+$fullJson | Set-Content -Path (Join-Path $OutputDirectory 'Details.json') -Encoding UTF8
+$summaryJson=ConvertTo-Json -InputObject ($rows.ToArray()) -Depth 5 -Compress
+$summaryB64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($summaryJson))
+$fullB64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($fullJson))
+$runTime=(Get-Date).ToString('yyyy-MM-dd HH:mm',[Globalization.CultureInfo]::InvariantCulture)
+$controllerZone=[System.Net.WebUtility]::HtmlEncode([TimeZoneInfo]::Local.Id)
 $head=@'
-<meta charset="utf-8"><style>
-body{font:14px Segoe UI,Arial,sans-serif;margin:24px;color:#17233a;background:#f5f7fa} h1,h2{color:#18314d} table{border-collapse:collapse;width:100%;background:white;margin:15px 0} th,td{border:1px solid #d6dee7;padding:8px;text-align:left;vertical-align:top;overflow-wrap:anywhere} th{background:#e8eef5;cursor:pointer} input{padding:10px;width:340px;max-width:95%;border:1px solid #aebacc} .bad{background:#fff0ee}.review{background:#fff9e6}.good{background:#edf8ef} .tablewrap{overflow:auto} small{color:#4b5c6e}
-#servers{max-width:100%;border:1px solid #d6dee7;border-radius:6px;max-height:75vh}
-#servers table{width:max-content;min-width:100%;margin:0;table-layout:auto}
-#servers th{position:sticky;top:0;z-index:2;white-space:nowrap;overflow-wrap:normal}
-#servers td{white-space:nowrap;overflow-wrap:normal;vertical-align:top}
-#servers td:nth-child(4),#servers td:nth-child(11),#servers td:last-child{white-space:normal;overflow-wrap:break-word;min-width:200px;max-width:400px}
-#servers td:nth-child(4){min-width:190px;max-width:230px}
-#servers td:first-child,#servers th:first-child{position:sticky;left:0;z-index:1;background:inherit;min-width:230px}
-#servers th:first-child{z-index:3;background:#e8eef5}
-#servers td:first-child{background:#f5f7fa}
-#servers td:nth-child(2){font-weight:600}
-#servers td:last-child{min-width:300px;max-width:400px}
-#servers details summary{cursor:pointer;color:#285d89;font-weight:600}
-#servers details p{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light;--bg:#f4f6fa;--ink:#17233a;--muted:#52647b;--border:#d9e1eb;--accent:#245b91}
+*{box-sizing:border-box}body{font:14px 'Segoe UI',Arial,sans-serif;margin:0;padding:24px;color:var(--ink);background:var(--bg)}
+h1{font-size:25px;margin:0 0 6px}h2{font-size:18px;margin:0 0 12px}p{line-height:1.55}.meta{color:var(--muted);font-size:13px;margin:0}
+.top{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px}
+.cards{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0 16px}.metric{flex:1 1 155px;background:white;border:1px solid var(--border);border-radius:8px;padding:13px;text-align:left}.metric strong{display:block;font-size:25px}.metric span{color:var(--muted);font-size:12px}.metric.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.panel{border:1px solid var(--border);border-radius:9px;background:white;padding:14px;margin:12px 0}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+button,input,select{font:inherit}button{cursor:pointer;border:1px solid #bdcbd9;background:white;border-radius:6px;padding:8px 12px;color:var(--ink)}button:hover{background:#edf3fa}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid #3176bd;outline-offset:2px}
+.primary{background:#245b91;color:white;border-color:#245b91}.primary:hover{background:#184876}.search{padding:9px;border:1px solid #bdcbd9;border-radius:6px;min-width:220px;flex:1}select{padding:8px;border:1px solid #bdcbd9;border-radius:6px;background:white;max-width:100%}
+details summary{cursor:pointer;font-weight:600;color:var(--accent)}.columnbox{margin:0 0 10px}.colgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:7px 12px;max-height:300px;overflow:auto;padding:10px 0}.colgrid label{display:flex;align-items:center;gap:7px;padding:3px 0;overflow-wrap:anywhere}
+#servers{overflow:auto;max-height:72vh;border:1px solid var(--border);border-radius:7px}table{border-collapse:separate;border-spacing:0;width:max-content;min-width:100%;font-size:13px}th,td{border-right:1px solid var(--border);border-bottom:1px solid var(--border);padding:8px;text-align:left;vertical-align:middle;white-space:nowrap}th{position:sticky;top:0;z-index:2;background:#e8eef5;font-weight:600}th:first-child,td:first-child{position:sticky;left:0;z-index:1;background:#f8fafc;min-width:150px}th:first-child{z-index:3;background:#e8eef5}
+tr:nth-child(even) td:not(:first-child){background:#f8fafc}tr:hover td{background:#eef4fc}td.long{white-space:normal;overflow-wrap:anywhere;min-width:200px;max-width:390px}td.long details{max-width:350px}td.long p{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}.headsort{border:0;background:transparent;padding:0 3px 0 0;font-weight:600;white-space:nowrap}.headsort:hover{background:transparent;text-decoration:underline}
+.help{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;margin-left:4px;width:19px;height:19px;border:1px solid #aebed0;border-radius:50%;background:white;color:#315b80;font-size:12px;font-weight:bold;padding:0}.help:hover{background:#dcecff}.state{display:inline-block;padding:3px 6px;border-radius:4px;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap}.good{color:#17643c;background:#e5f4e9}.bad{color:#a62325;background:#fce8e7}.warn{color:#805600;background:#fff0d3}.neutral{color:#53657a;background:#edf1f5}.empty{color:var(--muted);font-size:12px}
+.count{font-size:12px;color:var(--muted);margin:8px 0}.notice{font-size:12px;color:var(--muted);margin-top:16px}.notice p{max-width:1000px}
+dialog{max-width:min(580px,94vw);width:100%;padding:22px;border:1px solid var(--border);border-radius:10px;box-shadow:0 12px 60px #25354a35;color:var(--ink)}dialog::backdrop{background:#23324865}dialog h2{overflow-wrap:anywhere}dialog p{overflow-wrap:anywhere}dialog .close{float:right}dialog .label{font-weight:600;color:var(--muted);font-size:12px;margin:16px 0 4px}dialog .value{font-weight:600;overflow-wrap:anywhere}
+@media(max-width:700px){body{padding:12px}h1{font-size:21px}.panel{padding:9px}.metric{flex-basis:125px}}
 </style>
 '@
 $script=@'
 <script>
-const t=document.querySelector('#servers table');const b=t.tBodies[0]||t;const rows=Array.from(t.rows).slice(1);const headers=Array.from(t.rows[0].cells);const idx=headers.findIndex(x=>x.textContent==='Overall');
-for(const r of rows){const v=r.cells[idx].textContent;r.className=/UPDATE_REQUIRED|REMOTE_FAILED|AUDIT_ERROR|INVESTIGATE/.test(v)?'bad':/^(BASELINE_PASS_ONLY|PASS_CONFIGURED_SOURCE)$/.test(v)?'good':'review';}
-for(const r of rows){const c=r.cells[r.cells.length-1];const note=c.textContent.trim();if(note){const d=document.createElement('details');const sum=document.createElement('summary');sum.textContent='Show notes';const p=document.createElement('p');p.textContent=note;d.append(sum,p);c.textContent='';c.append(d);}}
-function filter(){let q=document.getElementById('query').value.toLowerCase();let s=document.getElementById('status').value;for(const r of rows){r.style.display=(!q||r.textContent.toLowerCase().includes(q))&&(!s||r.cells[idx].textContent===s)?'':'none';}}
-for(const s of [...new Set(rows.map(r=>r.cells[idx].textContent))].sort()){const o=document.createElement('option');o.textContent=s;document.getElementById('status').append(o);}
-headers.forEach((h,i)=>h.onclick=()=>{let asc=h.dataset.asc!=='1';h.dataset.asc=asc?'1':'0';rows.sort((a,b)=>(asc?1:-1)*a.cells[i].textContent.localeCompare(b.cells[i].textContent,undefined,{numeric:true}));for(const r of rows)b.appendChild(r);});
+"use strict";
+const byId=id=>document.getElementById(id);
+function bytesFromBase64(id){return Uint8Array.from(atob(byId(id).textContent.trim()),c=>c.charCodeAt(0))}
+const data=JSON.parse(new TextDecoder("utf-8").decode(bytesFromBase64("summary-data")));
+const rows=Array.isArray(data)?data:[data];
+// Every exported summary field has a human-readable label, explanation and action.
+const fields={
+Target:["Server","Target name supplied to the audit.","Confirm it is an authorized and current computer object."],
+Overall:["Overall","Prioritized audit roll-up. Other columns and findings can still require attention.","Open the status help and investigate independent patch, restart, coverage and finding results."],
+ComputerName:["Computer name","Host-reported Windows computer name.","Compare to the target if DNS or identity is unexpected."],
+ScanTimeLocal:["Scan time","Target-local time at collection, to the minute.","Check report freshness and target time zone."],
+TimeZone:["Time zone","Windows time-zone ID on the target; AD has no single time-zone setting.","Verify that domain servers use the expected local time zone."],
+TimeZoneOffset:["UTC offset at scan","Target offset at collection, not necessarily at historical installation time.","Use the raw UTC timestamps for cross-time-zone ordering."],
+ScanTimeUtc:["Scan UTC (raw)","Full machine-readable collection timestamp in UTC.","Use for integration or comparison across time zones."],
+BaselineDate:["Baseline date","Date of the embedded CVE criteria.","Check vendor guidance and update the baseline when new fixes are released."],
+OS:["Operating system","Windows product caption.","Verify supported lifecycle, edition and servicing channel."],
+Edition:["Edition","Windows EditionID.","Confirm that the baseline matches the edition and servicing channel."],
+Build:["Build","Observed Windows build and update build revision.","Compare with RequiredBuild and the official applicable servicing branch."],
+RequiredBuild:["Required build","Minimum embedded Windows build for this baseline.","If below the requirement, validate applicability and install approved updates."],
+IIS:["IIS","IIS installation or feature detection.","If unknown, verify IIS role and permissions. If not installed, IIS-specific results may not apply."],
+Framework:[".NET","Installed .NET Framework runtime family inferred from Release.","Compare with supported runtime versions and verify the servicing branch."],
+Release:[".NET release","Registry Release value for installed .NET Framework 4.x.","Use Microsoft release-key documentation to identify the installed runtime."],
+DotNetVersion:[".NET version","Version string from the Framework registry.","Review alongside Release and System.Web file evidence."],
+SystemWeb64:["System.Web x64","64-bit Framework System.Web.dll backing file version.","Compare with the relevant minimum in Files.csv."],
+SystemWeb32:["System.Web x86","32-bit Framework System.Web.dll backing file version.","Compare with the relevant minimum in Files.csv; consider 32-bit pools."],
+WindowsKB:["Windows KB","Expected Windows baseline KB.","Validate installed/superseding cumulative updates against vendor guidance."],
+WindowsKBEvidence:["Windows KB evidence","QFE or build evidence for the Windows KB.","Review exact servicing branch and any missing evidence."],
+WindowsStatus:["Windows patch","Windows baseline assessment.","Investigate missing or unverified patch evidence."],
+DotNetKB:[".NET KB","Expected component update for the detected Framework.","Verify installed component and supported servicing branch."],
+DotNetKBEvidence:[".NET KB evidence","Evidence of the component KB or file baseline.","Use QFE/CBS/file evidence together; file version alone does not establish a package identity."],
+DotNetStatus:[".NET patch",".NET baseline assessment.","Review Files.csv and install applicable approved fixes if below baseline."],
+LastBoot:["Last boot","Target-local last boot time, to the minute.","Compare with installation chronology; restart under change control if required."],
+LastBootUtc:["Last boot UTC (raw)","Full UTC boot timestamp for machine processing.","Use for precise ordering across time zones."],
+PendingReboot:["Pending reboot","Compatibility roll-up: true means positive or review evidence; false requires complete general probes; blank means unknown.","Review independent security chronology, general flags and worker status before scheduling any restart."],
+RestartStatus:["Restart roll-up","Legacy restart/chronology assessment.","Read the separate security, general and worker fields for the reason."],
+SecurityPatchRestartStatus:["Patch restart","Ordering of baseline installation evidence versus last boot.","If restart is required, review applicability and schedule approved downtime. Unverified chronology needs more evidence."],
+GeneralRebootStatus:["General reboot","Whether any available general registry/WUA reboot indicators are positive.","Review RebootEvidence; negative observations do not imply complete coverage."],
+WorkerRestartStatus:["IIS worker restart","Whether an observed IIS worker predates available patch evidence.","Verify old workers and use approved recycle/restart if needed. No older worker observed is not a memory-integrity check."],
+WuaRebootStatus:["WUA reboot","Final WUA reboot flag from direct COM or optional local task.","If unavailable remotely, use local execution or approved -LocalWuaCollector. Do not weaken DCOM/UAC."],
+WuaRebootSource:["WUA method","Collection method used for the final WUA reboot flag.","If a local task was used, review LocalWuaCleanup."],
+WuaDirectStatus:["WUA direct attempt","Initial direct COM result, retained separately from the final probe.","If final local probe succeeds, remote access denied is informational only."],
+WuaDirectError:["WUA direct error","Diagnostic from the initial direct attempt.","Compare with final WuaRebootStatus; no permissions change is required for expected WinRM restrictions."],
+LocalWuaCleanup:["Task cleanup","Cleanup result of the optional local WUA task.","If failed or interrupted, inspect the named task on the target and remove it only after verification."],
+RebootEvidenceCoverage:["Reboot coverage","Coverage of four registry indicators plus direct/fallback WUA reboot flag.","Partial or unavailable coverage requires additional evidence, not an automatic restart."],
+CBSRebootPending:["CBS reboot flag","CBS RebootPending registry indicator.","If true, verify servicing state and plan approved restart."],
+WindowsUpdateRebootRequired:["WU registry flag","Windows Update RebootRequired registry indicator.","If true, verify pending updates and schedule restart under change control."],
+PendingFileRenameOperations:["Pending file rename","Session Manager pending-file rename indicator; can be unrelated to security patches.","Inspect pending file operations and their owning software before restarting."],
+CBSPackagesPending:["CBS packages pending","CBS PackagesPending registry indicator.","Review pending servicing packages and planned maintenance."],
+WindowsPatchInstalledAt:["Windows installed","Target-local Windows baseline installation date/time; date only if exact evidence is absent.","Compare with LastBoot and WindowsPatchTimePrecision."],
+DotNetPatchInstalledAt:[".NET installed","Target-local component installation date/time; date only if exact evidence is absent.","Compare with LastBoot and DotNetPatchTimePrecision."],
+WindowsPatchInstalledAtUtc:["Windows install UTC (raw)","Full UTC time for exact Windows evidence only.","Use for machine integration; blank is not a date-only midnight."],
+DotNetPatchInstalledAtUtc:[".NET install UTC (raw)","Full UTC time for exact .NET evidence only.","Use for machine integration; blank is not a date-only midnight."],
+DotNetParentKB:[".NET parent KB","Offering KB associated with the component baseline.","An offering event alone cannot establish component installation."],
+DotNetComponentKB:[".NET component KB","Framework-specific component KB in the baseline.","Verify QFE or installed CBS package before relying on parent chronology."],
+WindowsPatchTimePrecision:["Windows time precision","Exact, calendar date only, or unknown.","Do not infer time-of-day from date-only evidence."],
+DotNetPatchTimePrecision:[".NET time precision","Exact, calendar date only, or unknown.","Do not infer time-of-day from date-only evidence."],
+InstallEvidenceSource:["Install sources","Sources used for Windows and .NET chronology.","Review matched KB, source and precision in InstallEvidence."],
+WuaHistoryStatus:["WUA history","Coverage of WUA installation history query.","Review errors or caps; consult both event logs and CBS independently."],
+SystemEventStatus:["System events","Coverage of WindowsUpdateClient ID 19 in System.","NO_EVENTS is distinct from access denied; review other sources."],
+OperationalEventStatus:["Operational events","Coverage of WindowsUpdateClient Operational event ID 19.","NO_EVENTS can occur even when the channel is enabled."],
+CBSInventoryStatus:["CBS inventory","Installed Windows package collection status.","If unavailable, consult QFE and event history; absence is inconclusive."],
+InstallEvidence:["Installation evidence","Matched component/parent KB, source, timestamp and precision.","Compare with vendor and servicing branch evidence."],
+RebootEvidence:["Restart evidence","Positive and review-only indicators behind the legacy restart roll-up.","Read each reason before deciding whether restart or recycle is needed."],
+UpdateAssessment:["Update assessment","Result of configured-source online update assessment.","Review missing updates and verify WSUS product/approval coverage."],
+CVE142748:["142748","CVE-2026-142748 (.NET/ASP.NET) dated baseline.","Validate relevant Framework file/package evidence; apply vendor fixes when missing."],
+CVE105519:["105519","CVE-2026-105519 (IIS) dated Windows baseline.","Check Windows build and applicable cumulative update."],
+CVE145705:["145705","CVE-2026-145705 (HTTP.sys) dated baseline.","Check applicable Windows branch and cumulative fix."],
+Net35:[".NET 3.5","NetFx3 feature installation state.","If installed, verify its own file/package baseline."],
+Net35Status:[".NET 3.5 patch","Assessment of applicable .NET 2.0/3.5 files.","If unknown or missing, verify feature and servicing evidence."],
+FileStatus:["File baseline","Observed System.Web file-version baseline assessment.","Inspect Files.csv; do not rely on one architecture alone."],
+WorkerStatus:["Worker scan","Coverage of IIS process/module observation.","Check Workers.csv; no active workers cannot demonstrate loaded versions."],
+ConfigStatus:["IIS config","Coverage of IIS configuration reads, not proof of safe settings.","Review Apps.csv and Findings.csv even if SUCCESS."],
+HuntStatus:["Threat hunt","Coverage of optional bounded incident triage.","Review Findings.csv; use EDR and incident response if suspicious."],
+FindingsCount:["Findings","Number of informational, review and high findings.","Inspect Findings.csv; this is not a vulnerability count."],
+HighFindingsCount:["High findings","Number of findings tagged High, irrespective of Overall.","Prioritize these findings; review the actual evidence before action."],
+UpdateSource:["Update source","Configured WUA source selection.","Verify WSUS or Microsoft Update scope and approvals."],
+WSUS:["WSUS","Configured WSUS endpoint if present.","Check approved server/product configuration; treat endpoint as sensitive."],
+ScanStatus:["Update scan","Coverage/result of online WUA search.","If not run, remove -FastOnly; if failed, verify local WUA and configured source."],
+MissingSecurity:["Missing security","Count of offered security/critical updates; blank if search did not succeed.","Review MissingUpdates.csv and approved remediation plan; zero is source-limited."],
+MissingSoftware:["Missing software","Count of offered software updates.","Review applicability and approved deployment."],
+HiddenSecurity:["Hidden security","Count of offered security/critical updates marked hidden.","Review why each was hidden and whether it should be approved."],
+Notes:["Notes","Diagnostics and collection limitations.","Read for affected checks, then retry only those checks if needed."]
+};
+const defaults=["Target","Overall","Build","CVE142748","CVE105519","CVE145705","SecurityPatchRestartStatus","GeneralRebootStatus","RebootEvidenceCoverage","ScanStatus","MissingSecurity","HighFindingsCount"];
+const keys=[...new Set(rows.flatMap(r=>Object.keys(r)))];
+const order=[...defaults.filter(k=>keys.includes(k)),...keys.filter(k=>!defaults.includes(k))];
+const visible=new Set(defaults.filter(k=>keys.includes(k)));
+const statusHelp={
+PASS:["Baseline evidence meets the applicable embedded threshold.","Keep current, verify vendor applicability and review other findings.","good"],
+PASS_HOTPATCH:["Windows Hotpatch baseline evidence accepted.","Review Hotpatch-specific chronology and current servicing guidance.","good"],
+PASS_CUMULATIVE:["Applicable cumulative Windows baseline meets the threshold.","Check the servicing branch and other independent evidence.","good"],
+BASELINE_PASS_ONLY:["Baseline checks passed; online update search was not run.","Run without -FastOnly for configured-source update search; review reboot coverage.","good"],
+PASS_CONFIGURED_SOURCE:["Baseline checks passed and configured source reported no remaining security updates.","Confirm WSUS scope, approvals, other findings and incident evidence.","good"],
+UPDATE_REQUIRED:["Missing baseline or offered security updates detected.","Review CVE and MissingUpdates evidence; install approved applicable fixes, then rescan.","bad"],
+REBOOT_REVIEW:["One or more restart, same-day or worker chronology indicators exist.","Read RebootEvidence; plan an approved restart or recycle only if needed.","warn"],
+INVESTIGATE:["High-severity threat triage evidence was detected.","Escalate to incident response and preserve evidence; do not assume confirmed compromise.","bad"],
+REVIEW:["One or more checks need clarification or have incomplete evidence.","Review findings, source-specific statuses and applicable vendor guidance.","warn"],
+REMOTE_FAILED:["No usable remote result was collected.","Verify DNS, WinRM, firewall and permissions without weakening security; retry or run locally.","bad"],
+AUDIT_ERROR:["The collector encountered an error.","Review Notes and retry affected target; do not treat as passed.","bad"],
+SCAN_INCOMPLETE:["Online update search did not complete successfully.","Check WUA/WSUS and run locally if necessary.","warn"],
+MISSING:["Required baseline evidence is below the threshold or a required update is offered.","Validate applicability; deploy approved fix and rescan.","bad"],
+BELOW_BASELINE:["Observed file version is below the embedded minimum.","Verify file branch and apply approved servicing update.","bad"],
+NOT_VERIFIED:["Available evidence cannot establish the expected baseline.","Inspect exact OS/Framework branch and package/file evidence.","warn"],
+UNKNOWN:["No reliable conclusion available for this field.","Check source coverage or update the baseline; do not assume safe.","warn"],
+NOT_LISTED_REVIEW:["This product is not listed in the embedded applicability matrix.","Verify official vendor applicability; do not assume PASS.","warn"],
+REVIEW_HOTPATCH:["Hotpatch branch needs independent verification.","Verify applicable Hotpatch packages and servicing history.","warn"],
+HOTPATCH_REVIEW:["Standard restart chronology is not sufficient for Hotpatch.","Check Hotpatch-specific vendor guidance and maintenance history.","warn"],
+VERIFIED:["Exact baseline installation evidence precedes the observed boot.","Review general reboot and worker status separately.","good"],
+DATE_ONLY_BEFORE_BOOT:["Baseline installation calendar date precedes boot date; exact time unavailable.","Use exact event/history evidence if needed; review other restart indicators.","warn"],
+SAME_DAY_UNVERIFIED:["Install and boot share a date without reliable time ordering.","Retrieve exact event/CBS/history evidence before deciding on restart.","warn"],
+RESTART_REQUIRED:["Observed baseline installation evidence follows the last boot.","Verify the servicing requirements and schedule approved restart.","bad"],
+BASELINE_KB_CHRONOLOGY_OK:["Baseline chronology is acceptable with available evidence.","Review independent restart coverage and workers.","good"],
+PENDING_OR_REVIEW:["Positive or review-only restart evidence exists.","Read RebootEvidence; do not assume every indicator requires restart.","warn"],
+INDICATORS_FOUND:["At least one general reboot indicator is positive.","Review the evidence and schedule maintenance as appropriate.","warn"],
+NO_INDICATORS_FOUND:["No positive indicator was found among available checks.","Check RebootEvidenceCoverage before concluding no reboot is needed.","good"],
+NO_OLDER_WORKER_OBSERVED:["No observed worker started before available patch evidence.","Review module/worker coverage; this is not proof of memory integrity.","good"],
+NO_ACTIVE_WORKERS:["No IIS worker was running during collection.","Inspect or recheck active applications under normal operation.","neutral"],
+REQUIRED:["WUA directly reported a pending restart.","Schedule approved reboot after verifying the maintenance context.","warn"],
+NOT_REQUIRED:["WUA directly reported no reboot requirement.","Review registry, chronology and worker evidence separately.","good"],
+UNAVAILABLE_REMOTE:["Direct WUA reboot interface rejected the WinRM session (commonly 0x80070005).","Use approved -LocalWuaCollector or local elevated PowerShell. Do not modify DCOM/UAC/firewall solely for this.","warn"],
+ACCESS_DENIED:["A collection source denied access.","Verify authorized access; use local execution when remote APIs are restricted.","warn"],
+ERROR:["The requested check failed.","Inspect Notes and method-specific diagnostics; retry on an authorized host.","bad"],
+TIMEOUT:["A bounded probe did not finish in time.","Check the target/task state, cleanup and retry with approved settings.","warn"],
+COMPLETE:["All defined general reboot probes returned a known result.","Review their values; complete is not a statement of overall security.","good"],
+PARTIAL:["Some evidence is missing or incomplete.","Review source statuses, Notes and findings; collect missing evidence if relevant.","warn"],
+UNAVAILABLE:["This source could not be collected.","Check source availability and use other independent evidence.","warn"],
+UNVERIFIED:["Evidence is insufficient to verify this condition.","Collect missing timestamps, settings or runtime evidence.","warn"],
+SUCCESS:["The collection operation succeeded.","Review the actual values and findings; success does not establish safe configuration.","neutral"],
+FAILED:["Collection or cleanup failed.","Review Notes; retry or inspect the affected resource under change control.","bad"],
+CAPPED:["Collection reached the configured event/history limit.","Query older or targeted records if evidence is missing.","warn"],
+NO_EVENTS:["No matching records were returned.","This is not evidence that updates are missing; check other sources.","neutral"],
+DISABLED:["Event channel is disabled.","Use available sources; enable logging only through approved policy if necessary.","warn"],
+NOT_RUN:["Optional or online check was not executed.","Run explicitly if this coverage is needed.","neutral"],
+NOT_CHECKED:["Check did not run or was not needed for this execution.","Review applicability and request the relevant collection if needed.","neutral"],
+NOT_APPLICABLE:["This specific check does not apply to the observed host.","Verify the applicability if the host inventory is unexpected.","neutral"],
+NOT_INSTALLED:["Feature or role was not detected as installed.","Verify inventory if the service is expected.","neutral"],
+INSTALLED:["Feature or role was detected as installed.","Review applicable patch and configuration assessments.","neutral"],
+NOT_OBSERVED:["Expected runtime evidence was not observed.","Retry with a relevant worker or inspect locally.","warn"],
+NOT_REQUESTED:["Optional task was not requested.","No task cleanup action is needed.","neutral"],
+NOT_NEEDED:["Optional task was requested but direct collection already sufficed, or execution was local.","No task cleanup action is needed.","neutral"],
+NOT_CREATED:["Task was not successfully registered.","Check task error/permissions; do not weaken security policy.","warn"],
+REMOVED:["Temporary local WUA task was removed successfully.","No further cleanup indicated.","good"],
+PENDING:["Temporary task cleanup is not confirmed.","Inspect the target for orphan tasks before manual cleanup.","warn"],
+EXACT:["An exact timestamp was available (display is truncated to minutes).","Use optional raw UTC for precise comparisons.","neutral"],
+DATE_ONLY:["Only a calendar date was available.","Do not infer a time or compare same-day ordering without exact evidence.","warn"],
+SECURITY_UPDATES_OFFERED:["Configured source offers security or critical updates.","Review and deploy approved applicable updates.","bad"],
+OTHER_UPDATES_OFFERED:["Configured source offers other software updates.","Assess applicability and change-control requirements.","neutral"],
+NO_UPDATES_OFFERED_BY_CONFIGURED_SOURCE:["No software updates were returned by the configured source.","Verify update source, product scope, approval and synchronization.","good"],
+WINRM_COM:["Direct COM in a remote session.","Expected remote restrictions can be handled without relaxing security.","neutral"],
+LOCAL_COM:["Direct COM on the target.","Inspect local WUA if access fails.","neutral"],
+LOCAL_SYSTEM_TASK:["Opt-in local SYSTEM task returned the reboot probe result.","Verify final status and cleanup; this is not full WUA search.","neutral"],
+QFE:["Installed hotfix inventory matched the KB.","Confirm branch and exact installation time if needed.","neutral"],
+BUILD:["Windows build met the baseline.","Confirm correct branch and supersedence.","neutral"],
+CBS_INSTALLED:["Installed CBS package identity matched the KB.","Verify package applicability and chronology.","neutral"],
+OLDER:["Runtime family is older than recognized supported families.","Check Microsoft lifecycle and plan approved upgrade.","warn"]
+};
+const statusFields=new Set(["Overall","IIS","WindowsStatus","DotNetStatus","PendingReboot","RestartStatus","SecurityPatchRestartStatus","GeneralRebootStatus","WorkerRestartStatus","WuaRebootStatus","WuaRebootSource","WuaDirectStatus","LocalWuaCleanup","RebootEvidenceCoverage","CBSRebootPending","WindowsUpdateRebootRequired","PendingFileRenameOperations","CBSPackagesPending","WindowsPatchTimePrecision","DotNetPatchTimePrecision","WuaHistoryStatus","SystemEventStatus","OperationalEventStatus","CBSInventoryStatus","UpdateAssessment","CVE142748","CVE105519","CVE145705","Net35","Net35Status","FileStatus","WorkerStatus","ConfigStatus","HuntStatus","ScanStatus","WindowsKBEvidence","DotNetKBEvidence","Framework"]);
+const booleanFields=new Set(["PendingReboot","CBSRebootPending","WindowsUpdateRebootRequired","PendingFileRenameOperations","CBSPackagesPending"]);
+const longFields=new Set(["OS","Notes","RebootEvidence","InstallEvidence","InstallEvidenceSource","WuaDirectError","WSUS"]);
+const info=k=>fields[k]||[k,"Additional audit evidence.","Review the corresponding evidence and documentation."];
+function stateInfo(k,v){
+ if(v===null||v===undefined||v==="")return ["No value was collected or this field is not applicable.","Check the associated status and Notes. Blank never means False or zero.","neutral"];
+ if(booleanFields.has(k)){const yes=String(v).toLowerCase()==="true";return yes?["The indicator is positive or needs review.","Read the independent reboot evidence; approve maintenance if needed.","warn"]:["This specific indicator is negative.","Review other indicators and coverage before drawing conclusions.","good"]}
+ if(k==="MissingSecurity"||k==="HiddenSecurity"||k==="HighFindingsCount"){return Number(v)>0?["One or more items require attention.","Open detailed evidence and prioritize validated findings or applicable updates.","bad"]:["No items counted by this completed collection.","Confirm coverage before relying on zero.","good"]}
+ if(k==="FindingsCount"||k==="MissingSoftware"){return ["Number of items reported by the relevant collection.","Read the detailed records and verify collection coverage.","neutral"]}
+ if(String(v).startsWith("PARTIAL_OR_FAILED_"))return ["WUA returned an incomplete or failed operation result code.","Review Notes and retry through an approved update source.","warn"];
+ if(String(v).startsWith("FILE_BASELINE"))return ["File baseline evidence exists, but package identity requires verification.","Check the applicable servicing branch and component package.","warn"];
+ return statusHelp[String(v)]||["Observed value: "+String(v),info(k)[2],"neutral"];
+}
+let sortKey="Target",ascending=true,selectedRows=[];
+function el(tag,txt,cls){const n=document.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n}
+function showHelp(k,v,hasValue){
+ const m=info(k);byId("helpTitle").textContent=m[0]+" ("+k+")";byId("helpDescription").textContent=m[1];byId("helpAction").textContent=m[2];
+ byId("helpStateBlock").hidden=!hasValue;
+ if(hasValue){const h=stateInfo(k,v);byId("helpValue").textContent=v===null||v===undefined||v===""?"Not available":String(v);byId("helpMeaning").textContent=h[0];byId("helpNext").textContent=h[1]}
+ const d=byId("helpDialog");if(typeof d.showModal==="function"){if(!d.open)d.showModal()}else{d.setAttribute("open","")}
+}
+function helpButton(k,v,hasValue){const b=el("button","?","help");b.type="button";b.title="Explain "+info(k)[0]+(hasValue?" value":"");b.setAttribute("aria-label",b.title);b.addEventListener("click",e=>{e.stopPropagation();showHelp(k,v,hasValue)});return b}
+function setVisible(list){visible.clear();list.forEach(k=>{if(keys.includes(k))visible.add(k)});visible.add("Target");renderColumns();render()}
+function renderColumns(){const box=byId("columnGrid");box.replaceChildren();for(const k of order){const label=el("label"),cb=el("input");cb.type="checkbox";cb.checked=visible.has(k);cb.disabled=k==="Target";cb.addEventListener("change",()=>{if(cb.checked)visible.add(k);else visible.delete(k);render()});label.append(cb,el("span",info(k)[0]));label.append(helpButton(k,null,false));box.append(label)}}
+function applyFilter(){const q=byId("query").value.trim().toLowerCase(),st=byId("status").value;return rows.filter(r=>(!st||r.Overall===st)&&(!q||Object.values(r).some(v=>v!==null&&String(v).toLowerCase().includes(q))))}
+function compare(a,b){const x=a[sortKey],y=b[sortKey],blank=v=>v===null||v===undefined||v==="";if(blank(x)&&blank(y))return 0;if(blank(x))return 1;if(blank(y))return -1;let c;if(typeof x==="number"&&typeof y==="number")c=x-y;else c=String(x).localeCompare(String(y),undefined,{numeric:true,sensitivity:"base"});return ascending?c:-c}
+function render(){
+ selectedRows=applyFilter().sort(compare);
+ const cols=order.filter(k=>visible.has(k));const head=byId("tableHead"),body=byId("tableBody");head.replaceChildren();body.replaceChildren();
+ const tr=el("tr");for(const k of cols){const th=el("th");th.scope="col";const b=el("button",info(k)[0]+(k===sortKey?(ascending?" ▲":" ▼"):""),"headsort");b.title="Sort by "+info(k)[0];b.onclick=()=>{if(sortKey===k)ascending=!ascending;else{sortKey=k;ascending=true}render()};if(k===sortKey)th.setAttribute("aria-sort",ascending?"ascending":"descending");th.append(b,helpButton(k,null,false));tr.append(th)}head.append(tr);
+ const fragment=document.createDocumentFragment();for(const r of selectedRows){const row=el("tr");for(const k of cols){const v=r[k];const td=el("td");const empty=v===null||v===undefined||v==="";const isStatus=statusFields.has(k)||["FindingsCount","HighFindingsCount","MissingSecurity","MissingSoftware","HiddenSecurity"].includes(k);
+ if(longFields.has(k)){td.classList.add("long");if(!empty){const d=el("details"),sum=el("summary",k==="Notes"?"Show notes":"Show evidence");d.append(sum,el("p",String(v)));td.append(d)}else td.append(el("span","—","empty"))}
+ else if(isStatus){const h=stateInfo(k,v);let label=empty?"—":String(v);if(k==="Framework"&&!empty&&v!=="UNKNOWN"&&v!=="OLDER")td.append(el("span",label));else td.append(el("span",label,"state "+h[2]));td.append(helpButton(k,v,true))}
+ else td.append(el("span",empty?"—":String(v),empty?"empty":""));
+ row.append(td)}fragment.append(row)}body.append(fragment);
+ if(!selectedRows.length){const rr=el("tr"),td=el("td","No matching targets.");td.colSpan=cols.length;rr.append(td);body.append(rr)}
+ byId("rowCount").textContent=selectedRows.length+" of "+rows.length+" targets | "+cols.length+" of "+keys.length+" columns";
+ for(const b of byId("metrics").querySelectorAll("button"))b.classList.toggle("active",b.dataset.filter===byId("status").value);
+}
+function download(name,content){const blob=new Blob([content],{type:"application/json;charset=utf-8"}),url=URL.createObjectURL(blob),a=el("a");a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)}
+function init(){
+ const status=byId("status"),metrics=byId("metrics");const counts=new Map();for(const r of rows){const key=r.Overall||"UNKNOWN";counts.set(key,(counts.get(key)||0)+1)}
+ const total=el("button",undefined,"metric");total.dataset.filter="";total.append(el("strong",String(rows.length)),el("span","All targets"));total.onclick=()=>{status.value="";render()};metrics.append(total);
+ for(const [key,n] of [...counts].sort((a,b)=>a[0].localeCompare(b[0]))){const option=el("option",key);option.value=key;status.append(option);const b=el("button",undefined,"metric");b.dataset.filter=key;b.append(el("strong",String(n)),el("span",key));b.title=stateInfo("Overall",key)[0];b.onclick=()=>{status.value=key;render()};metrics.append(b)}
+ byId("query").addEventListener("input",render);status.addEventListener("change",render);byId("resetCols").onclick=()=>setVisible(defaults);byId("allCols").onclick=()=>setVisible(order);byId("downloadFull").onclick=()=>download("Details.json",bytesFromBase64("full-data"));byId("downloadFiltered").onclick=()=>download("Servers-filtered.json",JSON.stringify(selectedRows,null,2));byId("closeHelp").onclick=()=>{const d=byId("helpDialog");if(typeof d.close==="function")d.close();else d.removeAttribute("open")};
+ renderColumns();render();
+}
+init();
 </script>
 '@
-$body="<h1>IIS Security and Windows Patch Audit v2.2</h1><p>Baseline: 2026-12-16 | Run: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Targets: $($rows.Count)</p><p>Patch evidence is not proof of no compromise. Unknown CVE baselines remain REVIEW; WUA reflects the configured update source. Blank PendingReboot means incomplete evidence, not False. Exact installation times are UTC; date-only evidence is local. Worker versions describe backing files, not a memory integrity check.</p>$stats<h2>Servers</h2><input id='query' oninput='filter()' placeholder='Search servers, CVEs, notes'><select id='status' onchange='filter()'><option value=''>All statuses</option></select><div id='servers' class='tablewrap'>$main</div><p>Scroll horizontally to view all columns. Expand Show notes for diagnostic details. See Files.csv, Apps.csv, Workers.csv, Findings.csv, MissingUpdates.csv and Details.json for evidence.</p>$script"
-ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.2' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
+$body=@"
+<div class="top"><div><h1>IIS Security Auditor v2.3</h1><p class="meta">Baseline: 2026-12-16 &nbsp; | &nbsp; Report: $runTime &nbsp; | &nbsp; Controller time zone: $controllerZone</p><p class="meta">Displayed target timestamps use each server's local Windows time (YYYY-MM-DD HH:mm).</p></div><div class="toolbar"><button id="downloadFull" class="primary" type="button">Download full JSON</button><button id="downloadFiltered" type="button">Download filtered JSON</button></div></div>
+<div class="cards" id="metrics"></div>
+<section class="panel"><h2>Server audit results</h2>
+<div class="toolbar"><input id="query" class="search" aria-label="Search all fields" placeholder="Search all fields, servers, CVEs, notes"><select id="status" aria-label="Filter by overall status"><option value="">All statuses</option></select></div>
+<details class="columnbox"><summary>Choose columns</summary><div class="toolbar" style="margin-top:10px"><button id="resetCols" type="button">Essential columns</button><button id="allCols" type="button">Show all columns</button></div><div class="colgrid" id="columnGrid"></div></details>
+<p id="rowCount" class="count"></p>
+<div id="servers"><table aria-label="Server audit results"><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
+<noscript><p>JavaScript is required for this offline dashboard. Open Servers.csv or Details.json for the same data.</p></noscript>
+</section>
+<details class="panel notice"><summary>How to interpret this report and its limitations</summary>
+<p>Patch evidence is not proof of no compromise: verify incident evidence separately. Unknown CVE baselines remain REVIEW; verify OS applicability against official guidance. WUA reflects the configured update source (including WSUS approvals). Blank PendingReboot means incomplete evidence, not False. Target times are displayed in local Windows time to the minute; exact UTC values remain available in optional columns and JSON. Date-only QFE evidence has no inferred time. Worker versions describe backing files, not memory integrity.</p>
+<p>The full JSON includes all targets and detailed findings, files, apps, workers and missing updates. Filtered JSON includes complete summary records for the currently matching targets, irrespective of visible columns. Protect reports as confidential infrastructure data.</p>
+<p>Use the ? button beside a column or status to see its meaning and recommended action. See Findings.csv, Files.csv, Apps.csv, Workers.csv, MissingUpdates.csv and Details.json for detailed evidence.</p></details>
+<dialog id="helpDialog" aria-labelledby="helpTitle"><button id="closeHelp" class="close" type="button">Close</button><h2 id="helpTitle"></h2><p id="helpDescription"></p><p class="label">Recommended action</p><p id="helpAction"></p><div id="helpStateBlock" hidden><hr><p class="label">Observed status / value</p><p class="value" id="helpValue"></p><p id="helpMeaning"></p><p class="label">What to do</p><p id="helpNext"></p></div></dialog>
+<script id="summary-data" type="application/octet-stream">$summaryB64</script>
+<script id="full-data" type="application/octet-stream">$fullB64</script>
+$script
+"@
+ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.3' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
 if ($OpenReport) {Invoke-Item (Join-Path $OutputDirectory 'Report.html')}
