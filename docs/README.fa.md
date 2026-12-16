@@ -2,7 +2,7 @@
 
 ابزار PowerShell برای ممیزی متمرکز وصله‌های Windows، نسخه واقعی .NET Framework، تنظیمات IIS و ASP.NET و بررسی اولیه آثار احتمالی نفوذ.
 
-نسخه ۲٫۱ پیش‌نمایش است. هیچ آپدیتی نصب نمی‌کند و سرورها را ری‌استارت نمی‌کند. اسکن آنلاین Windows Update ممکن است کش و اطلاعات سرویس به‌روزرسانی را تازه کند.
+نسخه ۲٫۲ پیش‌نمایش است. هیچ آپدیتی نصب نمی‌کند و سرورها را ری‌استارت نمی‌کند. اسکن آنلاین Windows Update ممکن است کش و اطلاعات سرویس به‌روزرسانی را تازه کند.
 
 ## اجرای سریع
 
@@ -33,3 +33,30 @@ Unblock-File .\Audit-IISSecurity.ps1
 فایل‌های گزارش محرمانه هستند؛ نام واقعی سرورها، مسیرها، کلیدها و گزارش‌های سازمان را در GitHub قرار ندهید. برای خطای WUA یا WinRM تنظیمات امنیتی را تضعیف نکنید؛ در صورت لزوم بررسی محلی انجام دهید.
 
 [راهنمای عملیات](OPERATIONS.md) · [تفسیر گزارش‌ها](REPORTS.md) · [محدودیت‌ها و نگهداری معیارها](BASELINES.md)
+
+## تغییرات نسخه 2.2
+
+وضعیت نصب وصله، راه‌اندازی مجدد پس از نصب وصله و نیاز عمومی به Restart مستقل گزارش می‌شوند. خطای دسترسی WUA در WinRM به معنی نصب نبودن وصله یا عدم نیاز به Restart نیست.
+
+| ستون | معنی |
+|---|---|
+| SecurityPatchRestartStatus | ترتیب زمانی نصب وصله‌های امنیتی و آخرین Boot |
+| GeneralRebootStatus | وجود یا عدم مشاهده شاخص‌های عمومی Restart |
+| WuaRebootStatus | وضعیت مستقل COM مربوط به WUA |
+| RebootEvidenceCoverage | کامل یا ناقص بودن بررسی شاخص‌های عمومی |
+| WorkerRestartStatus | بررسی زمان شروع Workerهای IIS نسبت به شواهد نصب |
+| WindowsPatchInstalledAt / DotNetPatchInstalledAt | زمان نصب UTC یا تاریخ محلی در صورت وجود فقط QFE |
+| InstallEvidenceSource | منبع شواهد نصب |
+| DotNetParentKB / DotNetComponentKB | KB مادر و بسته اختصاصی |
+
+اگر WUA از راه دور در دسترس نباشد و شاخص‌های دیگر منفی باشند، نتیجه عمومی NO_INDICATORS_FOUND همراه با پوشش PARTIAL است؛ ستون PendingReboot خالی می‌ماند، نه False.
+
+برای بررسی اختیاری WUA Reboot Flag روی یک سرور مجاز:
+
+```powershell
+.\Audit-IISSecurity.ps1 -ComputerName IIS2022 -FastOnly -LocalWuaCollector -OpenReport
+```
+
+این گزینه روی سرور مقصد یک Scheduled Task موقت با حساب SYSTEM ایجاد می‌کند، فقط Reboot Flag را می‌خواند و برای حذف Task تلاش می‌کند. در صورت قطع ناگهانی اسکن، Task باقیمانده را بررسی کنید. در حالت پیش‌فرض هیچ Taskی ایجاد نمی‌شود. این قابلیت جایگزین اسکن کامل Windows Update نیست.
+
+برای به‌روزرسانی کد پروژه: `git pull --ff-only`. ابتدا روی یک یا دو سرور آزمایش کنید.
