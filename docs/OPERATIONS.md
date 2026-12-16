@@ -1,5 +1,17 @@
 # Operations guide
 
+## Download without Git
+
+The script is self-contained. [Download Audit-IISSecurity.ps1](https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1), [download the ZIP archive](https://github.com/mkdotnet/IIS-SecurityAuditor/archive/refs/heads/main.zip), or use:
+
+```powershell
+Invoke-WebRequest -UseBasicParsing `
+    -Uri 'https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1' `
+    -OutFile '.\Audit-IISSecurity.ps1'
+```
+
+Run the download in the intended working directory. Review the file before elevated execution; use Unblock-File only after verifying trust. These links follow the main branch. Git is optional; re-download and review to update a standalone copy. For restricted servers, download on an authorized management computer and transfer securely.
+
 ## Controller setup
 
 Run 64-bit Windows PowerShell 5.1 on a Windows management computer. For AD discovery, verify the ActiveDirectory module:
