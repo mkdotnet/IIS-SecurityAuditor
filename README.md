@@ -2,7 +2,7 @@
 
 Read-only PowerShell auditing for Windows patch compliance, IIS, ASP.NET and Active Directory estates.
 
-**Version 2.1 | CVE baseline: 2026-12-16 | Preview**
+**Version 2.2 | CVE baseline: 2026-12-16 | Preview**
 
 Designed for administrators managing multiple Windows servers, including hosts without IIS. Collects local or authenticated remote evidence and produces CSV, JSON and a self-contained HTML report. It does not exploit vulnerabilities, install updates, restart servers, recycle pools or change security settings.
 
@@ -89,7 +89,7 @@ The default output is `IIS-Audit-yyyyMMdd-HHmmss` under the current directory.
 
 A baseline PASS is not proof of no compromise, a supported OS lifecycle or universal patch compliance. A WUA success only covers updates offered by the configured source. WSUS synchronization, approvals, supersedence, product selection and policies affect coverage. Remote COM access can fail with 0x80070005; the script records incomplete scans. Module file versions describe backing files, not memory integrity. A non-running worker cannot be assessed. Findings are not a vulnerability count.
 
-Version 2.1 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
+Version 2.2 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
 
 ## Documentation
 
@@ -106,3 +106,23 @@ Version 2.1 is an initial public preview, not a certified vulnerability scanner.
 ## License
 
 MIT — see [LICENSE](LICENSE). Use only on systems you own or are authorized to administer.
+
+## Restart evidence in v2.2
+
+The security patch restart chronology and general pending-reboot indicators are assessed independently.
+
+- `SecurityPatchRestartStatus`: compares Windows and .NET component installation evidence with the last boot. Exact timestamps are exported in UTC; QFE date-only evidence is local and is not labeled exact.
+- `GeneralRebootStatus`: records whether any available general reboot indicator is positive.
+- `WuaRebootStatus` and `RebootEvidenceCoverage`: distinguish a successful WUA probe from restricted or incomplete access. WinRM access denied (0x80070005) is reported as `UNAVAILABLE_REMOTE`, not as a negative reboot flag.
+- `PendingReboot`: True for positive/review evidence; False only when all general reboot probes succeed and no pending evidence is detected; blank when those probes are incomplete and no positive evidence exists.
+- Both System and WindowsUpdateClient/Operational Event ID 19, WUA successful installation history, component QFE and CBS installation timestamps provide chronology evidence. Parent KBs are used only with independent evidence that the component is installed.
+
+Default collection does not register scheduled tasks. For an explicitly authorized remote scan, optionally request the WUA reboot flag using a short-lived local SYSTEM scheduled task:
+
+```powershell
+.\Audit-IISSecurity.ps1 -ComputerName IIS2022 -FastOnly -LocalWuaCollector -OpenReport
+```
+
+This optional probe is for the reboot flag only, not a workaround for WUA update search/history failures. It does not install updates or reboot the host. It registers and starts a unique task, then attempts cleanup in a finally block; review cleanup status and check for orphan tasks if the scan is interrupted. See [operations](docs/OPERATIONS.md) and [report semantics](docs/REPORTS.md).
+
+Regression assertions: `powershell.exe -NoProfile -File .\tests\Test-RestartEvidence.ps1`. The assertions exercise the pure evidence helpers without executing a server audit. Windows integration validation remains required.
