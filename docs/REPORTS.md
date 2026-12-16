@@ -50,7 +50,7 @@ Handle exports as confidential. Redact examples before sharing; spreadsheet appl
 | WuaRebootStatus | REQUIRED, NOT_REQUIRED, UNAVAILABLE_REMOTE, ACCESS_DENIED, ERROR, TIMEOUT or NOT_CHECKED |
 | WuaRebootSource | WINRM_COM, LOCAL_COM or LOCAL_SYSTEM_TASK |
 | RebootEvidenceCoverage | COMPLETE only when all four registry probes and the WUA reboot flag are known; PARTIAL or UNAVAILABLE otherwise |
-| LocalWuaCleanup | NOT_REQUESTED, NOT_CREATED, REMOVED, FAILED or PENDING (interrupted probe) |
+| LocalWuaCleanup | NOT_REQUESTED, NOT_NEEDED, NOT_CREATED, REMOVED, FAILED or PENDING (interrupted probe) |
 | WorkerRestartStatus | REVIEW, NO_OLDER_WORKER_OBSERVED, NOT_APPLICABLE, UNVERIFIED or NOT_CHECKED |
 | CBSRebootPending, WindowsUpdateRebootRequired, PendingFileRenameOperations, CBSPackagesPending | Boolean observations; blank means unknown |
 | WindowsPatchInstalledAt / DotNetPatchInstalledAt | UTC ISO 8601 for exact evidence; local yyyy-MM-dd for date-only QFE |
