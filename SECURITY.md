@@ -29,3 +29,7 @@ Version 2.3 HTML embeds all detailed JSON for offline downloads. Hiding columns 
 ## Optional network discovery
 
 Use NetworkDiscovery only for authorized networks. Explicit DiscoveryCidr is strongly recommended on multi-interface/VPN controllers. Automatic scope is limited to private configured adapter subnets and a bounded address budget; routing tables do not expand scope. Discovery makes ordinary network probes and may generate logs, but does not authenticate to discovered devices, run NSE/exploit scripts, alter target configuration or install tools. Verify trusted Nmap executable and optional DHCP authorization. NetworkDiscovery JSON/CSV and embedded report metadata (including route/IP/MAC data) are confidential.
+
+## v2.7 preview metadata
+
+MSRC assessment is opt-in. Only fixed official HTTPS endpoints for validated month identifiers and the Microsoft release index are requested by the controller. No audit inventory is uploaded. Offline input is untrusted data; DTD/external entity resolution is disabled and no advisory content is executed. Campaign hunting reads bounded evidence only; it does not remediate. Protect all extended reports as sensitive.
