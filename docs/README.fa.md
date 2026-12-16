@@ -1,18 +1,22 @@
 # راهنمای فارسی IIS Security Auditor
 
+**[English README](../README.md) | [راهنمای فارسی](README.fa.md)**
+
 ابزار PowerShell برای ممیزی متمرکز وصله‌های Windows، نسخه واقعی .NET Framework، تنظیمات IIS و ASP.NET و بررسی اولیه آثار احتمالی نفوذ.
 
 نسخه ۲٫۳ پیش‌نمایش است. هیچ آپدیتی نصب نمی‌کند و سرورها را ری‌استارت نمی‌کند. اسکن آنلاین Windows Update ممکن است کش و اطلاعات سرویس به‌روزرسانی را تازه کند.
 
-## اجرای سریع
+## اجرای سریع (Quick Start)
 
-روی سیستم مدیریتی عضو دامین، با Windows PowerShell 5.1 نسخه ۶۴ بیتی و دسترسی مجاز اجرا کنید. ابتدا سورس را بازبینی کنید.
+از Windows PowerShell 5.1 نسخه ۶۴ بیتی استفاده کنید. فقط یکی از دو روش الف یا ب را انتخاب کنید و سپس به مرحله دوم بروید. نصب Git الزامی نیست.
 
-### دانلود بدون نیاز به Git
+### مرحله اول — دریافت اسکریپت
 
-[دانلود مستقیم فایل PowerShell](https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1) (با نام `Audit-IISSecurity.ps1` ذخیره کنید) یا [دانلود کل پروژه به‌صورت ZIP](https://github.com/mkdotnet/IIS-SecurityAuditor/archive/refs/heads/main.zip) و استخراج آن.
+#### روش الف — دانلود مستقیم (بدون Git)
 
-برای دانلود مستقیم فایل در پوشه جاری با Windows PowerShell 5.1:
+[دانلود مستقیم فایل Audit-IISSecurity.ps1](https://raw.githubusercontent.com/mkdotnet/IIS-SecurityAuditor/main/Audit-IISSecurity.ps1) · [دانلود کل پروژه به‌صورت ZIP](https://github.com/mkdotnet/IIS-SecurityAuditor/archive/refs/heads/main.zip)
+
+فایل را در پوشه کاری ذخیره کنید یا با PowerShell مستقیماً دانلود کنید:
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing `
@@ -20,29 +24,30 @@ Invoke-WebRequest -UseBasicParsing `
     -OutFile '.\Audit-IISSecurity.ps1'
 ```
 
-ابتدا سورس دانلودشده را بررسی کنید. پس از اطمینان از قابل اعتماد بودن فایل:
-
-```powershell
-Unblock-File .\Audit-IISSecurity.ps1
-```
-
-در صورت نصب Git، روش زیر نیز قابل استفاده است:
+#### روش ب — دریافت با Git
 
 ```powershell
 git clone https://github.com/mkdotnet/IIS-SecurityAuditor.git
 cd IIS-SecurityAuditor
 ```
 
-لینک‌های دانلود همیشه آخرین نسخه شاخه main را دریافت می‌کنند، نه یک Release ثابت. برای به‌روزرسانی فایل مستقل، آن را دوباره دانلود و بررسی کنید. اگر سرور به GitHub دسترسی ندارد، فایل را روی سیستم مدیریتی مجاز دانلود و به سرور منتقل کنید.
+### مرحله دوم — اجرای اسکریپت (مشترک برای هر دو روش)
 
-### اجرا
+ابتدا سورس را بررسی کنید و پس از اطمینان از قابل اعتماد بودن آن، PowerShell را با دسترسی Administrator در پوشه اسکریپت اجرا کنید.
 
 ```powershell
+Unblock-File .\Audit-IISSecurity.ps1
+
+# Local server (domain or workgroup)
 .\Audit-IISSecurity.ps1 -Local -FastOnly -OpenReport
+
+# All domain servers
 .\Audit-IISSecurity.ps1 -AllDomainServers -FastOnly -ThrottleLimit 16 -OpenReport
 ```
 
 برای اسکن کامل از منبع تنظیم‌شده Windows Update یا WSUS، پارامتر FastOnly را حذف کنید. برای بررسی محدود آثار نفوذ از ThreatHunt استفاده کنید؛ ابتدا روی تعداد کمی سرور آزمایش کنید.
+
+لینک‌های دانلود به آخرین نسخه شاخه main اشاره می‌کنند، نه یک Release ثابت. برای به‌روزرسانی، فایل را دوباره دانلود کنید یا در نسخه Git از `git pull --ff-only` استفاده کنید. تغییرات را قبل از اجرا بررسی کنید. اگر سرور به GitHub دسترسی ندارد، فایل را روی سیستم مدیریتی مجاز دانلود و به سرور منتقل کنید.
 
 ## تفسیر گزارش
 
