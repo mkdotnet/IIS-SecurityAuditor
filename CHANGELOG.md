@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.3 — 2026-12-16
+
+### Added
+- Offline HTML dashboard with 12 essential default columns, selectable full summary schema, sorting, search across hidden fields, status filters and presets.
+- Per-column and per-status interactive explanations and recommended actions.
+- Full detailed JSON and filtered summary JSON downloads; embedded evidence remains confidential.
+- Human-readable target-local timestamps to the minute, target Windows time-zone ID and offset, and separate exact UTC machine fields.
+- HighFindingsCount independent of Overall; initial WuaDirectStatus and WuaDirectError diagnostics.
+
+### Fixed
+- Successful optional local WUA reboot fallback no longer leaves the obsolete remote access-denied warning in Notes. Failed probes remain visible.
+- Long interpretation/limitation text moved into an expandable section.
+- Date-only QFE timestamps remain date-only; raw UTC evidence is preserved for ordering.
+- Embedded report JSON is base64 encoded and rendered as text, not executable markup.
+
+### Validation
+- Updated restart evidence assertions, report metadata checks, JavaScript syntax check and documentation. Actual browser/Windows fleet validation remains necessary.
+
+
 ## 2.2 — 2026-12-16
 
 ### Fixed
