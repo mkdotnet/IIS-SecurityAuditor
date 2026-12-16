@@ -12,3 +12,7 @@ jobs:
       - name: Parse PowerShell scripts (Windows PowerShell 5.1)
         shell: powershell
         run: .\tests\Test-Syntax.ps1
+
+      - name: Restart evidence regression assertions
+        shell: powershell
+        run: .\tests\Test-RestartEvidence.ps1
