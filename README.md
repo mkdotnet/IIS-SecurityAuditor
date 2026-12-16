@@ -4,7 +4,7 @@
 
 Read-only by default PowerShell auditing for Windows patch compliance, IIS, ASP.NET and Active Directory estates.
 
-**Version 2.3 | CVE baseline: 2026-12-16 | Preview**
+**Version 2.4 | CVE baseline: 2026-12-16 | Preview**
 
 Designed for administrators managing multiple Windows servers, including hosts without IIS. Collects local or authenticated remote evidence and produces CSV, JSON and a self-contained HTML report. It does not exploit vulnerabilities, install updates, restart servers, recycle pools or change security settings.
 
@@ -117,7 +117,7 @@ The default output is `IIS-Audit-yyyyMMdd-HHmmss` under the current directory.
 
 A baseline PASS is not proof of no compromise, a supported OS lifecycle or universal patch compliance. A WUA success only covers updates offered by the configured source. WSUS synchronization, approvals, supersedence, product selection and policies affect coverage. Remote COM access can fail with 0x80070005; the script records incomplete scans. Module file versions describe backing files, not memory integrity. A non-running worker cannot be assessed. Findings are not a vulnerability count.
 
-Version 2.3 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
+Version 2.4 is an initial public preview, not a certified vulnerability scanner. Thresholds must be independently checked against official advisories and relevant servicing branches. No comprehensive Windows integration test matrix has been completed. Do not rely on its output alone for incident closure or emergency patch decisions.
 
 ## Documentation
 
@@ -155,14 +155,15 @@ This optional probe is for the reboot flag only, not a workaround for WUA update
 
 Regression assertions: `powershell.exe -NoProfile -File .\tests\Test-RestartEvidence.ps1`. The assertions exercise the pure evidence helpers without executing a server audit. Windows integration validation remains required.
 
-## Interactive dashboard (v2.3)
+## Interactive dashboard (v2.4)
 
 Open Report.html locally in a modern browser. It works offline and requires JavaScript, but no network or external scripts.
 
-- Initially shows 12 essential columns: target, overall, build, three CVE results, patch restart, general reboot, reboot coverage, online scan status, missing security updates and high-severity findings.
+- Initially shows 13 essential columns: target, IPv4 address, overall, build, three CVE results, patch restart, general reboot, reboot coverage, online scan status, missing security updates and high-severity findings.
 - Choose columns expands a checklist of every summary field. Essential columns restores the default layout; Show all columns reveals all available evidence.
 - Click a column name to sort, and a status card or the status selector to filter. Search covers all summary fields, including hidden columns.
-- Click the ? button beside any column or status to see its meaning and recommended action.
+- Click the ? button beside any column or status to see its meaning and recommended action. Switch Help: فارسی / Help: English in the dialog or toolbar to change descriptions and actions only; English titles and status codes remain unchanged. Both languages work offline.
+- IPv4 addresses are collected on the target from IP-enabled network adapters and shown by default. Optional IPv6 and IP inventory status columns are available; all observed addresses are retained in CSV and JSON. Loopback and unspecified addresses are excluded. Remote failures are not assigned an inferred DNS address.
 - Download full JSON exports all detailed evidence, including hidden columns and filtered-out targets. Download filtered JSON exports complete summary rows of matching targets, irrespective of column visibility. No data leaves the browser.
 - Date display: target-local YYYY-MM-DD HH:mm; date-only QFE remains YYYY-MM-DD. Windows TimeZone and scan offset are selectable. Full UTC timestamps are preserved for machine processing. AD does not define a single time zone; hosts must use the intended domain time-zone policy.
 - Direct WUA COM result is separate from the final probe. A successful optional local probe does not leave a misleading access-denied warning in Notes.
