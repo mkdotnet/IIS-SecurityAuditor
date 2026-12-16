@@ -72,3 +72,9 @@ Full JSON downloads all detailed target records, not only visible rows or column
 Human timestamps (LastBoot, ScanTimeLocal, WindowsPatchInstalledAt, DotNetPatchInstalledAt and worker Started) use each target's Windows time zone, with minute precision. Exact raw UTC fields (LastBootUtc, ScanTimeUtc, WindowsPatchInstalledAtUtc, DotNetPatchInstalledAtUtc and StartedUtc) preserve precise machine evidence. Date-only values never receive an invented time. For hosts in different time zones, compare UTC fields. TimeZoneOffset records offset at scan, not at every historical event. A remote-failed target has no verified target-local time.
 
 WuaDirectStatus / WuaDirectError preserve the initial COM diagnostic. WuaRebootStatus / WuaRebootSource report the final result. If local fallback succeeds, Notes no longer repeats the original expected access-denied error. If it fails, Notes reports the final failure and direct status. HighFindingsCount counts High findings independently of the Overall precedence; it does not count confirmed incidents.
+
+## IP inventory and bilingual help (v2.4)
+
+IPAddress contains the comma-separated IPv4 addresses reported by IP-enabled target adapters, excluding loopback and unspecified addresses. IPv6Address includes reported IPv6 addresses (including link-local) with the same exclusions. IPInventoryStatus distinguishes SUCCESS, NO_ADDRESSES and UNAVAILABLE. Failed remote targets have no verified IP inventory. These values do not identify a unique management interface or prove connectivity. Treat address data as confidential. IPv4 is visible by default; IPv6 and inventory coverage are optional columns.
+
+Help: فارسی / Help: English switches only descriptions, status explanations and recommended actions. Column titles, status codes, report controls and export schema stay English. Persian prose is right-to-left. Both language catalogs are embedded for offline operation.
