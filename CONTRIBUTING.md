@@ -9,3 +9,5 @@
 7. Update documentation and CHANGELOG.md when behavior or output changes.
 
 Do not submit private customer data or unredacted logs. Use synthetic fixtures. A syntax check is not an integration test.
+
+For changes to restart evidence, run both tests/Test-Syntax.ps1 and tests/Test-RestartEvidence.ps1. Do not publish real server logs or test against production without authorization. Scheduled-task changes require a separate Windows integration pilot.
