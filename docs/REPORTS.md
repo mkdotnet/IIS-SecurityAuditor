@@ -40,3 +40,25 @@ $f | Where-Object Severity -eq 'High' | Format-List Target,Kind,Location,Detail
 - Restart checks can be incomplete when COM/history/events are unavailable. Review Notes even when the summary is green.
 
 Handle exports as confidential. Redact examples before sharing; spreadsheet applications may interpret values beginning with formula characters.
+
+## v2.2 independent restart fields
+
+| Field | Semantics |
+|---|---|
+| SecurityPatchRestartStatus | VERIFIED (exact installation chronology before boot), DATE_ONLY_BEFORE_BOOT, RESTART_REQUIRED, SAME_DAY_UNVERIFIED, UNVERIFIED or HOTPATCH_REVIEW |
+| GeneralRebootStatus | INDICATORS_FOUND, NO_INDICATORS_FOUND or UNVERIFIED |
+| WuaRebootStatus | REQUIRED, NOT_REQUIRED, UNAVAILABLE_REMOTE, ACCESS_DENIED, ERROR, TIMEOUT or NOT_CHECKED |
+| WuaRebootSource | WINRM_COM, LOCAL_COM or LOCAL_SYSTEM_TASK |
+| RebootEvidenceCoverage | COMPLETE only when all four registry probes and the WUA reboot flag are known; PARTIAL or UNAVAILABLE otherwise |
+| LocalWuaCleanup | NOT_REQUESTED, NOT_CREATED, REMOVED, FAILED or PENDING (interrupted probe) |
+| WorkerRestartStatus | REVIEW, NO_OLDER_WORKER_OBSERVED, NOT_APPLICABLE, UNVERIFIED or NOT_CHECKED |
+| CBSRebootPending, WindowsUpdateRebootRequired, PendingFileRenameOperations, CBSPackagesPending | Boolean observations; blank means unknown |
+| WindowsPatchInstalledAt / DotNetPatchInstalledAt | UTC ISO 8601 for exact evidence; local yyyy-MM-dd for date-only QFE |
+| WindowsPatchTimePrecision / DotNetPatchTimePrecision | EXACT, DATE_ONLY or UNKNOWN |
+| DotNetParentKB / DotNetComponentKB | Offering KB (if mapped) and installed-framework-specific baseline KB |
+| InstallEvidence / InstallEvidenceSource | Matched KB, source, timestamp and precision |
+| WuaHistoryStatus / SystemEventStatus / OperationalEventStatus / CBSInventoryStatus | Source-specific coverage, including NO_EVENTS versus unavailable/denied/disabled/capped |
+
+`PendingReboot` remains a compatibility roll-up: True for positive general, chronology or older-worker review indicators; False only if no such indicators and general coverage is complete; blank for incomplete general coverage with no positive/review evidence. Review the separate chronology and worker fields even if False. `BASELINE_PASS_ONLY` may coexist with partial general reboot coverage because it is explicitly a baseline-only result; `PASS_CONFIGURED_SOURCE` additionally requires complete general reboot coverage. Neither certifies absence of compromise.
+
+Parent event/history evidence is accepted only when the component KB is independently corroborated by QFE or an installed CBS package. Exact evidence older than the component QFE date is excluded. The newest eligible exact installation timestamp wins; when no exact evidence is available, QFE can establish calendar-date ordering but not a same-day ordering. CBS timestamp fallback matches installed package identities containing the KB; not all cumulative package identities expose a KB, so absence remains inconclusive. Supersedence is not inferred solely from chronology.
