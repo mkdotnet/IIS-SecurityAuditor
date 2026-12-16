@@ -87,3 +87,20 @@ Microsoft reference: https://learn.microsoft.com/en-us/windows/win32/wua_sdk/usi
 Open Report.html in a modern browser with JavaScript enabled; internet access is not needed. Choose columns to reveal diagnostics and detailed timestamp fields, and use ? help beside headers/states. Full JSON exports every detailed target; filtered JSON exports matching complete summary records. Treat the HTML itself as confidential because it contains embedded detailed evidence. Check each server's Windows TimeZone if local clocks differ.
 
 For WUA diagnostics, inspect WuaRebootStatus, WuaRebootSource, LocalWuaCleanup and WuaDirectStatus together. A successful local task supersedes the expected direct access-denied warning, without discarding its separate diagnostic field. An unsuccessful local task still needs review. No DCOM or UAC change is implied.
+
+## Standalone server / workgroup (no domain membership)
+
+Copy Audit-IISSecurity.ps1 to the target Windows server, review its source, then open 64-bit Windows PowerShell 5.1 as Administrator in that directory. Git, Active Directory, RSAT, Kerberos and WinRM are not required for local execution.
+
+```powershell
+# Quick CVE baseline and configuration audit
+.\Audit-IISSecurity.ps1 -Local -FastOnly -OpenReport
+
+# Full audit including configured-source Windows Update search
+.\Audit-IISSecurity.ps1 -Local -OpenReport
+
+# Full audit plus bounded threat triage for the past 30 days
+.\Audit-IISSecurity.ps1 -Local -ThreatHunt -HuntDays 30 -OpenReport
+```
+
+Local execution targets only the current computer. The WUA reboot flag is queried directly on the host; WinRM-specific COM restrictions do not apply, although other local WUA errors may still occur. Do not specify -LocalWuaCollector: no temporary remote task is needed. The full online update search requires access to the configured update source. Reports are generated locally; the HTML dashboard can be opened offline in a modern browser, including on another authorized management computer if the server has no browser (omit -OpenReport in that case). Protect transferred reports as confidential. No updates are installed and no reboot is initiated.
