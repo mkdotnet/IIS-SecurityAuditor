@@ -9,3 +9,5 @@ This is a defensive, read-only Windows/IIS audit project. Preserve Windows Power
 - Review status precedence, error paths, coverage, output escaping and compatibility when changing code.
 - Run tests/Test-Syntax.ps1; distinguish syntax checks from actual Windows integration testing.
 - Update README, relevant docs and CHANGELOG for user-visible changes.
+
+Preserve v2.2 default non-mutating operation. The opt-in local WUA collector is a narrow exception for temporary task registration/cleanup to read the reboot flag; do not broaden it to arbitrary execution, installation, or permanent persistence. Run Test-RestartEvidence.ps1 when modifying evidence helpers. Keep partial coverage and parent KB corroboration explicit.
