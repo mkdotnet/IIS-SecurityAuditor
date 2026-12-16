@@ -86,3 +86,7 @@ All Persian column and state descriptions and actions were rewritten for practic
 ## Network discovery (v2.5)
 
 NetworkDiscovery.csv and NetworkDiscovery.json are independent of Servers.csv and Details.json. The HTML section has a separate JSON download and search/filter controls. An AD name match is only a candidate, no AD name match does not assert workgroup membership, and an unobserved address is not classified offline. A matched existing audit result is not a PASS. See [field/status semantics](NETWORK-DISCOVERY.md#outputs).
+
+## Network discovery OS filter (v2.6)
+
+OSFamily, OSConfidence, OSDetectionSource, OSDetectionStatus, OSIdentityConflict, NmapMatchAccuracy and OSCandidates describe OS evidence. VERIFIED requires actual audit/local OS evidence without recorded identity conflict. Nmap matches are estimates. Unknown includes conflicts and insufficient evidence. Windows-only changes initial HTML and console display; full CSV/JSON retain every observed device. Audit coverage and AD filters remain independent.
