@@ -59,3 +59,24 @@ For 80 servers, start with 2 hosts, then use 8–16 concurrent targets. Full WUA
 ## Operator workflow
 
 Fast baseline scan → review missing, failed and ambiguous targets → perform approved remediation outside the auditor → rescan → full configured-source update search → targeted incident investigation if warranted. Preserve before/after evidence in protected storage.
+
+## v2.2 reboot evidence and optional local probe
+
+No DCOM, UAC, Firewall, WinRM or GPO weakening is required. The Windows Update Agent ISystemInformation interface can reject remote callers. The default remote collector retains the independent registry probes (CBS RebootPending, WindowsUpdate RebootRequired, CBS PackagesPending, PendingFileRenameOperations), WUA history where available and installation events in both System and WindowsUpdateClient/Operational.
+
+Use `-LocalWuaCollector` only if you explicitly authorize temporary task registration on managed targets:
+
+```powershell
+.\Audit-IISSecurity.ps1 -ComputerName IIS2022 -FastOnly -LocalWuaCollector -OpenReport
+```
+
+The option is effective only on remote targets when direct WUA reboot access fails. It registers a uniquely named `IIS-SecurityAuditor-Wua-<GUID>` task running a fixed PowerShell command as Local SYSTEM, without a trigger or payload/result files. It polls the task result for up to 45 seconds; the task execution limit is one minute. Cleanup is attempted in finally. This is not a WUA Search or QueryHistory fallback. It does not download/install updates. It requires existing admin authorization and Task Scheduler cmdlets/service. A forcibly terminated run may leave an on-demand task behind. Review `LocalWuaCleanup` and Notes; inspect any remaining tasks before manually removing them.
+
+```powershell
+# Inventory only; run on the affected target if cleanup is uncertain.
+Get-ScheduledTask -TaskName 'IIS-SecurityAuditor-Wua-*'
+```
+
+A blank PendingReboot value means coverage was incomplete and no positive/review evidence was observed. It does not mean False. `-FastOnly` skips the full update search, not evidence collection. Pilot the new version on a small set before increasing concurrency; allow extra time for CBS fallbacks and the optional task.
+
+Microsoft reference: https://learn.microsoft.com/en-us/windows/win32/wua_sdk/using-wua-from-a-remote-computer
