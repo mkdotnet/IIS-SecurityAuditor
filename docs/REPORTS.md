@@ -90,3 +90,7 @@ NetworkDiscovery.csv and NetworkDiscovery.json are independent of Servers.csv an
 ## Network discovery OS filter (v2.6)
 
 OSFamily, OSConfidence, OSDetectionSource, OSDetectionStatus, OSIdentityConflict, NmapMatchAccuracy and OSCandidates describe OS evidence. VERIFIED requires actual audit/local OS evidence without recorded identity conflict. Nmap matches are estimates. Unknown includes conflicts and insufficient evidence. Windows-only changes initial HTML and console display; full CSV/JSON retain every observed device. Audit coverage and AD filters remain independent.
+
+## v2.7 preview reports
+
+ExtendedAssessment.json, CVEAssessment.csv, MsrcCatalog.csv, ModernRuntimes.csv and HostingInventory.csv are separate from legacy Overall and CVE columns. Source status, revision and evidence are retained. The HTML has searchable extended tables and bilingual help; no catalog or unmapped product is not a PASS. See [interpretation](MSRC-ASSESSMENT.md#interpretation).
