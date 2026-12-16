@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  Version 2.1 | Windows patch and IIS security audit, baseline 2026-12-16.
+  Version 2.2 | Windows patch and IIS security audit, baseline 2026-12-16.
   No OS allowlist for inventory/WUA. Unknown CVE baselines remain REVIEW.
   Requires Windows PowerShell 5.1 or compatible Windows host.
   References: https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update
@@ -9,6 +9,7 @@
   File version thresholds cross-checked against https://github.com/peterschmidtdk/NemesIIS-Scan (third-party matrix).
   Run locally or centrally via Kerberos/WinRM. No updates installed or rebooted.
   Default: local full audit; use -FastOnly to skip online WUA search.
+  Optional -LocalWuaCollector uses a temporary local SYSTEM task for the reboot flag only.
   WUA results reflect the configured update source, not the entire MS catalog.
 #>
 [CmdletBinding(DefaultParameterSetName='Local')]
@@ -22,6 +23,7 @@ param(
     [Parameter(ParameterSetName='Domain')]
     [Parameter(ParameterSetName='AllComputers')][pscredential]$Credential,
     [switch]$FastOnly,
+    [switch]$LocalWuaCollector, # Opt-in: temporary SYSTEM task for the WUA reboot flag on remote targets
     [Parameter(Mandatory,ParameterSetName='AllComputers')]
     [Parameter(ParameterSetName='OU')][switch]$AllDomainComputers, # Include workstations and missing AD OS metadata
     [switch]$ThreatHunt,
@@ -33,7 +35,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $worker = {
-    param([bool]$SkipScan,[bool]$Hunt,[int]$Days)
+    param([bool]$SkipScan,[bool]$Hunt,[int]$Days,[bool]$IsRemote=$false,[bool]$UseLocalWuaCollector=$false)
     $ErrorActionPreference = 'Stop'
     $notes = New-Object 'System.Collections.Generic.List[string]'
     $missing = New-Object 'System.Collections.Generic.List[object]'
@@ -48,12 +50,149 @@ $worker = {
         $v = $f.VersionInfo
         return [version]::new($v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart)
     }
+    # Pure helpers are exercised by tests/Test-RestartEvidence.ps1.
+    function Convert-EvidenceUtc([datetime]$Time,[bool]$UnspecifiedIsUtc) {
+        if ($Time.Kind -eq [DateTimeKind]::Unspecified -and $UnspecifiedIsUtc) {
+            return [datetime]::SpecifyKind($Time,[DateTimeKind]::Utc)
+        }
+        return $Time.ToUniversalTime()
+    }
+    function Get-DotNetParentKB([int]$Build,[string]$ComponentKB) {
+        switch ($Build) {
+            20348 { if ($ComponentKB -in @('KB5137287','KB5137284')) {return 'KB5139776'} }
+            17763 { if ($ComponentKB -in @('KB5137289','KB5137290')) {return 'KB5139772'} }
+            19044 { if ($ComponentKB -in @('KB5137288','KB5137285')) {return 'KB5139806'} }
+            19045 { if ($ComponentKB -in @('KB5137288','KB5137285')) {return 'KB5139773'} }
+        }
+        return ''
+    }
+    function Resolve-PatchChronology {
+        param([string]$KB,[string]$ParentKB,[object[]]$History,[object[]]$Events,[object[]]$Packages,[object[]]$Qfe,[datetime]$Boot)
+        $out=[ordered]@{KB=$KB;MatchedKB='';InstalledAt='';Source='';Precision='UNKNOWN';Status='UNVERIFIED';TimeUtc=$null}
+        if (-not $KB -or $KB -eq 'KB5143588') {return [pscustomobject]$out}
+        $rx='(?<![A-Za-z0-9])'+[regex]::Escape($KB)+'(?!\d)'
+        $q=@($Qfe | Where-Object {$_.HotFixID -eq $KB})
+        $installedPackages=@($Packages | Where-Object {$_.PackageName -match $rx -and $_.PackageState -eq 'Installed'})
+        $ids=@($KB)
+        # An offering KB is chronology evidence, never standalone proof of component installation.
+        if ($ParentKB -and ($q.Count -or $installedPackages.Count)) {$ids+=$ParentKB}
+        $candidate=New-Object 'System.Collections.Generic.List[object]'
+        $qDates=@($q | Where-Object {$_.InstalledOn} | ForEach-Object {[datetime]$_.InstalledOn} | Sort-Object -Descending)
+        $qDate=if ($qDates.Count) {$qDates[0].Date} else {$null}
+        foreach ($id in $ids) {
+            $pattern='(?<![A-Za-z0-9])'+[regex]::Escape($id)+'(?!\d)'
+            foreach ($h in @($History | Where-Object {$_.Title -match $pattern -and $_.Date})) {
+                $d=Convert-EvidenceUtc ([datetime]$h.Date) $true
+                if ($qDate -and $d.ToLocalTime().Date -lt $qDate) {continue}
+                $candidate.Add([pscustomobject]@{TimeUtc=$d;Source='WUA_HISTORY';MatchedKB=$id})
+            }
+            foreach ($e in @($Events | Where-Object {$_.Text -match $pattern -and $_.TimeCreated})) {
+                $d=Convert-EvidenceUtc ([datetime]$e.TimeCreated) $false
+                if ($qDate -and $d.ToLocalTime().Date -lt $qDate) {continue}
+                $candidate.Add([pscustomobject]@{TimeUtc=$d;Source=$e.Source;MatchedKB=$id})
+            }
+        }
+        foreach ($p in $installedPackages) {
+            if ($p.InstallTime) {
+                try {
+                    $d=Convert-EvidenceUtc ([datetime]$p.InstallTime) $true
+                    if ($d.Year -lt 2000 -or ($qDate -and $d.ToLocalTime().Date -lt $qDate)) {continue}
+                    $candidate.Add([pscustomobject]@{TimeUtc=$d;Source='CBS_INSTALL_TIME';MatchedKB=$KB})
+                } catch { }
+            }
+        }
+        $latest=$candidate | Sort-Object TimeUtc -Descending | Select-Object -First 1
+        if ($latest) {
+            $out.TimeUtc=$latest.TimeUtc; $out.InstalledAt=$latest.TimeUtc.ToString('o')
+            $out.Source=$latest.Source; $out.MatchedKB=$latest.MatchedKB; $out.Precision='EXACT'
+            $out.Status=if ($latest.TimeUtc -gt (Convert-EvidenceUtc $Boot $false)) {'RESTART_REQUIRED'} else {'VERIFIED'}
+        } elseif ($qDate) {
+            $out.InstalledAt=$qDate.ToString('yyyy-MM-dd'); $out.Source='QFE_DATE'; $out.MatchedKB=$KB; $out.Precision='DATE_ONLY'
+            $out.Status=if ($qDate -gt $Boot.Date) {'RESTART_REQUIRED'} elseif ($qDate -eq $Boot.Date) {'SAME_DAY_UNVERIFIED'} else {'DATE_ONLY_BEFORE_BOOT'}
+        }
+        return [pscustomobject]$out
+    }
+    function Get-InstallEvents([string]$LogName,[string]$Source,[datetime]$Since) {
+        $out=[ordered]@{Status='UNKNOWN';Events=@()}
+        try {
+            $log=Get-WinEvent -ListLog $LogName -ErrorAction Stop
+            if (-not $log.IsEnabled) {$out.Status='DISABLED';return [pscustomobject]$out}
+            $ev=@(Get-WinEvent -FilterHashtable @{LogName=$LogName;ProviderName='Microsoft-Windows-WindowsUpdateClient';Id=19;StartTime=$Since} -MaxEvents 500 -ErrorAction Stop)
+            $out.Status=if ($ev.Count -ge 500) {'CAPPED'} else {'SUCCESS'}
+            $out.Events=@(foreach ($e in $ev) {
+                $message=''
+                try {$message=[string]$e.Message} catch {}
+                try {$message+=' '+$e.ToXml()} catch {}
+                if ($message.Trim()) {[pscustomobject]@{TimeCreated=$e.TimeCreated;Text=$message;Source=$Source}}
+            })
+            if ($out.Events.Count -lt $ev.Count) {$out.Status='PARTIAL'}
+        } catch {
+            if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') {$out.Status='NO_EVENTS'}
+            elseif ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.HResult -eq -2147024891) {$out.Status='ACCESS_DENIED'}
+            else {$out.Status='UNAVAILABLE'}
+        }
+        return [pscustomobject]$out
+    }
+    function Get-RebootSummary([object[]]$Flags,[string]$WuaStatus) {
+        $known=@($Flags | Where-Object {$null -ne $_.Value})
+        $positive=@($known | Where-Object {$_.Value -eq $true})
+        $complete=($known.Count -eq $Flags.Count -and $WuaStatus -in @('REQUIRED','NOT_REQUIRED'))
+        $status=if ($positive.Count -or $WuaStatus -eq 'REQUIRED') {'INDICATORS_FOUND'} elseif ($known.Count -or $WuaStatus -eq 'NOT_REQUIRED') {'NO_INDICATORS_FOUND'} else {'UNVERIFIED'}
+        return [pscustomobject]@{Status=$status;Coverage=if ($complete) {'COMPLETE'} elseif ($known.Count -or $WuaStatus -in @('REQUIRED','NOT_REQUIRED')) {'PARTIAL'} else {'UNAVAILABLE'}}
+    }
+    function Invoke-LocalWuaRebootProbe {
+        # No script/output file or trigger: fixed command, unique task, no persistent schedule.
+        # Only called with explicit opt-in and an existing authorized admin session.
+        $name='IIS-SecurityAuditor-Wua-'+[guid]::NewGuid().ToString('N')
+        $out=[ordered]@{Status='ERROR';Cleanup='NOT_CREATED';Detail=''}
+        $created=$false
+        try {
+            $code="try { if ((New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop).RebootRequired) { exit 10 } else { exit 11 } } catch { exit 12 }"
+            $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+            $exe=Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $action=New-ScheduledTaskAction -Execute $exe -Argument "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded"
+            $principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+            $null=Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings -ErrorAction Stop
+            $created=$true; $out.Cleanup='PENDING'
+            $before=(Get-ScheduledTaskInfo -TaskName $name -ErrorAction Stop).LastRunTime
+            Start-ScheduledTask -TaskName $name -ErrorAction Stop
+            $deadline=[datetime]::UtcNow.AddSeconds(45)
+            $out.Status='TIMEOUT'
+            do {
+                Start-Sleep -Seconds 1
+                $task=Get-ScheduledTask -TaskName $name -ErrorAction Stop
+                $info=Get-ScheduledTaskInfo -TaskName $name -ErrorAction Stop
+                if ($info.LastRunTime -gt $before -and $task.State -notin @('Running','Queued') -and $info.LastTaskResult -ne 267009) {
+                    $out.Status=switch ([int64]$info.LastTaskResult) {10 {'REQUIRED'} 11 {'NOT_REQUIRED'} 12 {'ERROR'} default {'ERROR'}}
+                    if ($out.Status -eq 'ERROR') {$out.Detail="Task result $($info.LastTaskResult)"}
+                    break
+                }
+            } while ([datetime]::UtcNow -lt $deadline)
+        } catch {$out.Status='ERROR';$out.Detail=$_.Exception.Message}
+        finally {
+            if ($created) {
+                try {
+                    $task=Get-ScheduledTask -TaskName $name -ErrorAction Stop
+                    if ($task.State -in @('Running','Queued')) {Stop-ScheduledTask -TaskName $name -ErrorAction Stop}
+                    Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction Stop
+                    $out.Cleanup='REMOVED'
+                } catch {$out.Cleanup='FAILED';$out.Detail+=" Cleanup failed for $name; review manually."}
+            }
+        }
+        return [pscustomobject]$out
+    }
     $r = [ordered]@{
         ComputerName=$env:COMPUTERNAME; ScanTimeUtc=[datetime]::UtcNow.ToString('o'); BaselineDate='2026-12-16';
         OS=''; Edition=''; Build=''; RequiredBuild=''; IIS='UNKNOWN'; Framework='UNKNOWN'; Release=$null; DotNetVersion='';
         SystemWeb64=''; SystemWeb32=''; WindowsKB=''; WindowsKBEvidence=''; WindowsStatus='UNKNOWN';
         DotNetKB=''; DotNetKBEvidence=''; DotNetStatus='UNKNOWN'; LastBoot=''; PendingReboot=$null;
         CVE142748='UNKNOWN'; CVE105519='UNKNOWN'; CVE145705='UNKNOWN'; Net35='UNKNOWN'; Net35Status='UNKNOWN'; FileStatus='UNKNOWN'; WorkerStatus='NOT_CHECKED'; ConfigStatus='NOT_CHECKED'; HuntStatus='NOT_RUN'; FindingsCount=0;
+        WuaRebootStatus='NOT_CHECKED'; WuaRebootSource=''; LocalWuaCleanup='NOT_REQUESTED'; RebootEvidenceCoverage='UNAVAILABLE';
+        CBSRebootPending=$null; WindowsUpdateRebootRequired=$null; PendingFileRenameOperations=$null; CBSPackagesPending=$null;
+        SecurityPatchRestartStatus='UNVERIFIED'; GeneralRebootStatus='UNVERIFIED'; WorkerRestartStatus='NOT_CHECKED';
+        WindowsPatchInstalledAt=''; DotNetPatchInstalledAt=''; DotNetParentKB=''; DotNetComponentKB=''; InstallEvidenceSource='';
+        WindowsPatchTimePrecision='UNKNOWN'; DotNetPatchTimePrecision='UNKNOWN'; WuaHistoryStatus='NOT_CHECKED'; SystemEventStatus='NOT_CHECKED'; OperationalEventStatus='NOT_CHECKED'; CBSInventoryStatus='NOT_CHECKED';
         RestartStatus='UNVERIFIED'; InstallEvidence=''; UpdateAssessment='NOT_RUN'; RebootEvidence=''; UpdateSource=''; WSUS=''; ScanStatus='NOT_RUN'; MissingSecurity=$null;
         MissingSoftware=$null; HiddenSecurity=$null; Overall='REVIEW'; Notes=''; MissingUpdates=@(); Files=@(); Apps=@(); Workers=@(); Findings=@()
     }
@@ -137,11 +276,16 @@ $worker = {
         }
         $family=if ($r.Framework -in @('4.6.2','4.7','4.7.1','4.7.2')) {'Legacy'} else {$r.Framework}
         if ($netmap.ContainsKey($b)) { $r.DotNetKB=[string]$netmap[$b][$family] }
+        $cbsPackages=@()
+        $r.DotNetComponentKB=$r.DotNetKB
+        $r.DotNetParentKB=Get-DotNetParentKB $b $r.DotNetKB
         if ($r.DotNetKB -and $qfeIds -contains $r.DotNetKB) { $r.DotNetKBEvidence='QFE' }
         elseif ($r.DotNetKB) {
             try {
-                if (@(Get-WindowsPackage -Online -ErrorAction Stop | Where-Object { $_.PackageName -match ([regex]::Escape($r.DotNetKB)+'(?!\d)') -and $_.PackageState -eq 'Installed' }).Count) { $r.DotNetKBEvidence='CBS_INSTALLED' }
-            } catch { $notes.Add("CBS inventory: $($_.Exception.Message)") }
+                $cbsPackages=@(Get-WindowsPackage -Online -ErrorAction Stop)
+                $r.CBSInventoryStatus='SUCCESS'
+                if (@($cbsPackages | Where-Object { $_.PackageName -match ([regex]::Escape($r.DotNetKB)+'(?!\d)') -and $_.PackageState -eq 'Installed' }).Count) { $r.DotNetKBEvidence='CBS_INSTALLED' }
+            } catch { $r.CBSInventoryStatus='UNAVAILABLE'; $notes.Add("CBS inventory: $($_.Exception.Message)") }
         }
         # File versions are a second independent signal; do not infer safety for unlisted OS/families.
         $min4=$null; $min2=$null
@@ -191,49 +335,95 @@ $worker = {
         if ($r.DotNetStatus -eq 'PASS' -and -not $r.DotNetKBEvidence) {$r.DotNetKBEvidence='FILE_BASELINE (verify servicing branch)'}
         $r.Net35Status=if ($r.Net35 -eq 'NOT_INSTALLED') {'NOT_APPLICABLE'} elseif (@($v2 | Where-Object Status -eq 'BELOW_BASELINE').Count) {'MISSING'} elseif ($r.Net35 -eq 'INSTALLED' -and $min2 -and $v2.Count -and -not $missingArch2 -and -not $fileError -and -not @($v2 | Where-Object Status -ne 'PASS').Count) {'PASS'} else {'UNKNOWN'}
         $r.CVE142748=if ($r.DotNetStatus -eq 'MISSING' -or $r.Net35Status -eq 'MISSING') {'MISSING'} elseif ($r.DotNetStatus -eq 'PASS' -and $r.Net35Status -in @('PASS','NOT_APPLICABLE')) {'PASS'} else {'NOT_VERIFIED'}
-        $reboot = New-Object 'System.Collections.Generic.List[string]'
-        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $reboot.Add('CBS') }
-        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $reboot.Add('WindowsUpdate') }
-        try {
-            $si = New-Object -ComObject Microsoft.Update.SystemInfo
-            if ($si.RebootRequired) { $reboot.Add('WUA') }
-        } catch { $notes.Add("WUA reboot flag: $($_.Exception.Message)") }
-        $sm = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction SilentlyContinue
-        if ($sm.PendingFileRenameOperations) { $reboot.Add('PendingFileRenameOperations (review)') }
-        # QFE dates are often date-only. A later calendar date proves boot was before install.
-        foreach ($h in @($qfe | Where-Object { $_.HotFixID -in @($r.WindowsKB,$r.DotNetKB) -and $_.HotFixID -ne 'KB5143588' })) {
-            if ($h.InstalledOn -and ([datetime]$h.InstalledOn).Date -gt $cim.LastBootUpTime.Date) { $reboot.Add("Boot predates $($h.HotFixID)") }
+        $reboot=New-Object 'System.Collections.Generic.List[string]'
+        $general=New-Object 'System.Collections.Generic.List[string]'
+        $workerRestart=New-Object 'System.Collections.Generic.List[string]'
+        $regChecks=@(
+            @{Field='CBSRebootPending';Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending';Label='CBS'},
+            @{Field='WindowsUpdateRebootRequired';Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired';Label='WindowsUpdate'},
+            @{Field='CBSPackagesPending';Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\PackagesPending';Label='CBS PackagesPending'}
+        )
+        foreach ($check in $regChecks) {
+            try {
+                $r[$check.Field]=[bool](Test-Path -LiteralPath $check.Path -ErrorAction Stop)
+                if ($r[$check.Field]) {$general.Add($check.Label)}
+            } catch {$notes.Add("Registry reboot probe unavailable: $($check.Field)")}
         }
-        # Exact install history when available; dates from QFE alone are not time-precise.
+        try {
+            $sm=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction Stop
+            $r.PendingFileRenameOperations=[bool]$sm.PendingFileRenameOperations
+            if ($r.PendingFileRenameOperations) {$general.Add('PendingFileRenameOperations (review)')}
+        } catch {$notes.Add('PendingFileRenameOperations probe unavailable.')}
+        $r.WuaRebootSource=if ($IsRemote) {'WINRM_COM'} else {'LOCAL_COM'}
+        try {
+            $si=New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop
+            $r.WuaRebootStatus=if ($si.RebootRequired) {'REQUIRED'} else {'NOT_REQUIRED'}
+        } catch {
+            if ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.HResult -eq -2147024891) {
+                $r.WuaRebootStatus=if ($IsRemote) {'UNAVAILABLE_REMOTE'} else {'ACCESS_DENIED'}
+                $notes.Add("WUA reboot flag: $($r.WuaRebootStatus) (0x80070005); independent evidence retained.")
+            } else {$r.WuaRebootStatus='ERROR';$notes.Add("WUA reboot flag: $($_.Exception.Message)")}
+        }
+        if ($UseLocalWuaCollector -and $IsRemote -and $r.WuaRebootStatus -notin @('REQUIRED','NOT_REQUIRED')) {
+            $probe=Invoke-LocalWuaRebootProbe
+            $r.WuaRebootStatus=$probe.Status; $r.WuaRebootSource='LOCAL_SYSTEM_TASK'; $r.LocalWuaCleanup=$probe.Cleanup
+            if ($probe.Detail) {$notes.Add("Local WUA collector: $($probe.Detail)")}
+            if ($probe.Cleanup -eq 'FAILED') {Add-Finding 'Coverage' 'High' 'Local WUA collector' 'Temporary task cleanup failed; review Notes and remove the named task.'}
+        }
+        if ($r.WuaRebootStatus -eq 'REQUIRED') {$general.Add('WUA')}
+        $flags=@(foreach ($key in @('CBSRebootPending','WindowsUpdateRebootRequired','PendingFileRenameOperations','CBSPackagesPending')) {
+            [pscustomobject]@{Name=$key;Value=$r[$key]}
+        })
+        $summary=Get-RebootSummary $flags $r.WuaRebootStatus
+        $r.GeneralRebootStatus=$summary.Status; $r.RebootEvidenceCoverage=$summary.Coverage
+        foreach ($item in $general) {$reboot.Add($item)}
+        # History and both Event 19 channels are independent. Missing records are not access errors.
         $history=@(); $patchTime=$null
         try {
-            $hs=(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+            $hs=(New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop).CreateUpdateSearcher()
             $total=$hs.GetTotalHistoryCount()
+            $r.WuaHistoryStatus=if ($total -gt 500) {'CAPPED'} elseif ($total -gt 0) {'SUCCESS'} else {'NO_EVENTS'}
             if ($total -gt 0) {
                 $hc=$hs.QueryHistory(0,[Math]::Min(500,$total))
-                for ($hi=0;$hi -lt $hc.Count;$hi++) {$he=$hc.Item($hi); if ($he.Operation -eq 1 -and $he.ResultCode -eq 2) {$history+= $he}}
+                for ($hi=0;$hi -lt $hc.Count;$hi++) {
+                    $he=$hc.Item($hi)
+                    if ($he.Operation -eq 1 -and $he.ResultCode -in @(2,3)) {
+                        # Only unequivocal success is eligible for chronology.
+                        if ($he.ResultCode -eq 2) {$history+=[pscustomobject]@{Title=$he.Title;Date=$he.Date}}
+                    }
+                }
             }
-        } catch { $notes.Add("WUA history: $($_.Exception.Message)") }
-        $installEvents=@()
-        try {
-            $installEvents=@(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-WindowsUpdateClient/Operational';Id=19;StartTime=[datetime]'2026-12-08'} -MaxEvents 500 -ErrorAction Stop)
-        } catch { $notes.Add('WindowsUpdateClient installation events unavailable or not present.') }
-        $dates=@(); $chronologyUnknown=$false; $installEvidence=@()
-        foreach ($kb in @($r.WindowsKB,$r.DotNetKB) | Where-Object {$_ -and $_ -ne 'KB5143588'}) {
-            $h=@($history | Where-Object { $_.Title -match ([regex]::Escape($kb)+'(?!\d)') } | Sort-Object Date -Descending | Select-Object -First 1)
-            if ($h.Count) { $d=[datetime]$h[0].Date; $dates+=$d; $installEvidence+="$kb WUA $($d.ToString('o'))"; if ($d -gt $cim.LastBootUpTime) {$reboot.Add("Boot predates WUA history $kb")} }
-            else {
-                $ie=@($installEvents | Where-Object { $_.Message -match ([regex]::Escape($kb)+'(?!\d)') } | Sort-Object TimeCreated -Descending | Select-Object -First 1)
-                if ($ie.Count) { $d=[datetime]$ie[0].TimeCreated; $dates+=$d; $installEvidence+="$kb Event19 $($d.ToString('o'))"; if ($d -gt $cim.LastBootUpTime) {$reboot.Add("Boot predates Event19 $kb")}; continue }
-                $q=@($qfe | Where-Object HotFixID -eq $kb | Select-Object -First 1)
-                if ($q.Count -and $q[0].InstalledOn) {
-                    $d=[datetime]$q[0].InstalledOn; $installEvidence+="$kb QFE $($d.ToString('yyyy-MM-dd')) (date only)"
-                    if ($d.Date -eq $cim.LastBootUpTime.Date) {$reboot.Add("Same-day boot/install for $kb (time unverified)")}
-                } else {$chronologyUnknown=$true; $notes.Add("Exact restart chronology unavailable for $kb (may be superseded).")}
-            }
+        } catch {$r.WuaHistoryStatus='UNAVAILABLE';$notes.Add("WUA history: $($_.Exception.Message)")}
+        $since=[datetime]'2026-12-08'
+        $sys=Get-InstallEvents 'System' 'SYSTEM_EVENT19' $since
+        $op=Get-InstallEvents 'Microsoft-Windows-WindowsUpdateClient/Operational' 'OPERATIONAL_EVENT19' $since
+        $r.SystemEventStatus=$sys.Status; $r.OperationalEventStatus=$op.Status
+        $installEvents=@($sys.Events)+@($op.Events)
+        $winChron=Resolve-PatchChronology -KB $r.WindowsKB -History $history -Events $installEvents -Packages $cbsPackages -Qfe $qfe -Boot $cim.LastBootUpTime
+        $netChron=Resolve-PatchChronology -KB $r.DotNetKB -ParentKB $r.DotNetParentKB -History $history -Events $installEvents -Packages $cbsPackages -Qfe $qfe -Boot $cim.LastBootUpTime
+        # Avoid DISM overhead when exact history already exists; query once as a fallback.
+        if ($r.CBSInventoryStatus -eq 'NOT_CHECKED' -and ($winChron.Precision -ne 'EXACT' -or $netChron.Precision -ne 'EXACT')) {
+            try {
+                $cbsPackages=@(Get-WindowsPackage -Online -ErrorAction Stop); $r.CBSInventoryStatus='SUCCESS'
+                $winChron=Resolve-PatchChronology -KB $r.WindowsKB -History $history -Events $installEvents -Packages $cbsPackages -Qfe $qfe -Boot $cim.LastBootUpTime
+                $netChron=Resolve-PatchChronology -KB $r.DotNetKB -ParentKB $r.DotNetParentKB -History $history -Events $installEvents -Packages $cbsPackages -Qfe $qfe -Boot $cim.LastBootUpTime
+            } catch {$r.CBSInventoryStatus='UNAVAILABLE';$notes.Add("CBS installation chronology: $($_.Exception.Message)")}
         }
-        $r.InstallEvidence=$installEvidence -join '; '
-        if (-not $r.WindowsKB -or -not $r.DotNetKB) {$chronologyUnknown=$true}
+        $r.WindowsPatchInstalledAt=$winChron.InstalledAt; $r.DotNetPatchInstalledAt=$netChron.InstalledAt
+        $r.WindowsPatchTimePrecision=$winChron.Precision; $r.DotNetPatchTimePrecision=$netChron.Precision
+        $installEvidence=@(); $sources=@(); $dates=@()
+        foreach ($ch in @($winChron,$netChron)) {
+            if ($ch.Source) {
+                $installEvidence+="$($ch.KB) via $($ch.MatchedKB) $($ch.Source) $($ch.InstalledAt) ($($ch.Precision))"
+                $sources+="$($ch.KB):$($ch.Source)"
+            }
+            if ($ch.TimeUtc) {$dates+=$ch.TimeUtc.ToLocalTime()}
+            if ($ch.Status -eq 'RESTART_REQUIRED') {$reboot.Add("Boot predates $($ch.KB) ($($ch.Source))")}
+            elseif ($ch.Status -eq 'SAME_DAY_UNVERIFIED') {$reboot.Add("Same-day boot/install for $($ch.KB) (time unverified)")}
+        }
+        $r.InstallEvidence=$installEvidence -join '; '; $r.InstallEvidenceSource=$sources -join '; '
+        $states=@($winChron.Status,$netChron.Status)
+        $r.SecurityPatchRestartStatus=if ($states -contains 'RESTART_REQUIRED') {'RESTART_REQUIRED'} elseif ($states -contains 'SAME_DAY_UNVERIFIED') {'SAME_DAY_UNVERIFIED'} elseif ($r.WindowsStatus -eq 'PASS_HOTPATCH') {'HOTPATCH_REVIEW'} elseif ($states -contains 'UNVERIFIED') {'UNVERIFIED'} elseif ($states -contains 'DATE_ONLY_BEFORE_BOOT') {'DATE_ONLY_BEFORE_BOOT'} else {'VERIFIED'}
         if ($dates.Count) {$patchTime=$dates | Sort-Object -Descending | Select-Object -First 1}
         if ($r.IIS -eq 'INSTALLED') {
             $r.WorkerStatus='SUCCESS'; $r.ConfigStatus='SUCCESS'
@@ -295,7 +485,7 @@ $worker = {
             foreach ($proc in $active) {
                 try {
                     $started=$proc.StartTime
-                    if ($patchTime -and $started -lt $patchTime) {$reboot.Add("w3wp PID $($proc.Id) predates patch history")}
+                    if ($patchTime -and $started -lt $patchTime) {$workerRestart.Add("w3wp PID $($proc.Id) predates patch history");$reboot.Add("w3wp PID $($proc.Id) predates patch history")}
                     $mods=@($proc.Modules | Where-Object {$_.ModuleName -match '^(clr|mscorwks|System\.Web)(\.ni)?\.dll$'})
                     if (-not $mods.Count) { $workers.Add([pscustomobject]@{PID=$proc.Id;Pool=$pools[[int]$proc.Id];Started=$started.ToString('o');Module='NONE_OBSERVED';Path='';FileVersion='';Status='NOT_OBSERVED'}) }
                     foreach ($mod in $mods) {
@@ -383,8 +573,10 @@ $worker = {
             }
             if ($queue.Count -gt 0 -or $seen -ge $cap -or $fileFindings -ge 200) {$r.HuntStatus='PARTIAL';$notes.Add('Recent file hunt cap reached; not a complete file inventory.')}
         } elseif ($Hunt) {$r.HuntStatus='NOT_APPLICABLE'}
-        $r.PendingReboot = ($reboot.Count -gt 0); $r.RebootEvidence=$reboot -join '; '
-        $r.RestartStatus=if ($r.PendingReboot) {'PENDING_OR_REVIEW'} elseif ($chronologyUnknown) {'UNVERIFIED'} elseif ($r.WindowsStatus -eq 'PASS_HOTPATCH') {'HOTPATCH_REVIEW'} else {'BASELINE_KB_CHRONOLOGY_OK'}
+        $r.WorkerRestartStatus=if ($workerRestart.Count) {'REVIEW'} elseif ($r.WorkerStatus -eq 'NOT_APPLICABLE') {'NOT_APPLICABLE'} elseif ($r.WorkerStatus -ne 'SUCCESS' -or -not $patchTime -or -not $workers.Count) {'UNVERIFIED'} else {'NO_OLDER_WORKER_OBSERVED'}
+        $r.PendingReboot=if ($reboot.Count) {$true} elseif ($r.RebootEvidenceCoverage -eq 'COMPLETE') {$false} else {$null}
+        $r.RebootEvidence=$reboot -join '; '
+        $r.RestartStatus=if ($reboot.Count) {'PENDING_OR_REVIEW'} elseif ($r.SecurityPatchRestartStatus -eq 'HOTPATCH_REVIEW') {'HOTPATCH_REVIEW'} elseif ($r.SecurityPatchRestartStatus -notin @('VERIFIED','DATE_ONLY_BEFORE_BOOT')) {'UNVERIFIED'} else {'BASELINE_KB_CHRONOLOGY_OK'}
         $wu = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
         $au = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
         $r.WSUS = [string]$wu.WUServer
@@ -421,6 +613,7 @@ $worker = {
         elseif ($r.WindowsStatus -notin @('PASS','PASS_HOTPATCH') -or $r.CVE142748 -ne 'PASS' -or $r.CVE145705 -notin @('PASS','PASS_CUMULATIVE') -or $r.IIS -eq 'UNKNOWN' -or $r.ConfigStatus -in @('FAILED','PARTIAL') -or $r.WorkerStatus -eq 'PARTIAL' -or $r.RestartStatus -ne 'BASELINE_KB_CHRONOLOGY_OK' -or ($Hunt -and $r.HuntStatus -eq 'PARTIAL') -or @($findings | Where-Object Severity -eq 'High').Count -gt 0) { $r.Overall='REVIEW' }
         elseif ($SkipScan) { $r.Overall='BASELINE_PASS_ONLY' }
         elseif ($r.ScanStatus -ne 'SUCCESS') { $r.Overall='SCAN_INCOMPLETE' }
+        elseif ($r.RebootEvidenceCoverage -ne 'COMPLETE') { $r.Overall='REVIEW' }
         else { $r.Overall='PASS_CONFIGURED_SOURCE' }
         if ($r.IIS -eq 'NOT_INSTALLED') { $notes.Add('IIS role not installed; retained for inventory coverage.') }
     } catch { $r.Overall='AUDIT_ERROR'; $notes.Add($_.Exception.Message) }
@@ -453,7 +646,7 @@ function Add-Result($target,$data,$failure) {
     $details.Add([pscustomobject]@{Target=$target;Data=$data})
     foreach ($n in @('Files','Apps','Workers','Findings')) {foreach ($item in @($data.$n)) {if ($null -ne $item) {$extra[$n].Add(($item | Select-Object -Property (@(@{n='Target';e={$target}})+@($item.PSObject.Properties.Name | Where-Object {$_ -notin @('PSComputerName','RunspaceId','PSShowComputerName')}))))}}}
     foreach ($u in @($data.MissingUpdates)) { if ($null -ne $u) { $updates.Add(($u | Select-Object @{n='Target';e={$target}},ComputerName,KB,Title,Severity,SecurityOrCritical,Hidden,Categories,UpdateId)) } }
-    $fields = @('ComputerName','ScanTimeUtc','BaselineDate','OS','Edition','Build','RequiredBuild','IIS','Framework','Release','DotNetVersion','SystemWeb64','SystemWeb32','WindowsKB','WindowsKBEvidence','WindowsStatus','DotNetKB','DotNetKBEvidence','DotNetStatus','LastBoot','PendingReboot','RestartStatus','InstallEvidence','RebootEvidence','UpdateAssessment','CVE142748','CVE105519','CVE145705','Net35','Net35Status','FileStatus','WorkerStatus','ConfigStatus','HuntStatus','FindingsCount','UpdateSource','WSUS','ScanStatus','MissingSecurity','MissingSoftware','HiddenSecurity','Overall','Notes')
+    $fields = @('ComputerName','ScanTimeUtc','BaselineDate','OS','Edition','Build','RequiredBuild','IIS','Framework','Release','DotNetVersion','SystemWeb64','SystemWeb32','WindowsKB','WindowsKBEvidence','WindowsStatus','DotNetKB','DotNetKBEvidence','DotNetStatus','LastBoot','PendingReboot','RestartStatus','SecurityPatchRestartStatus','GeneralRebootStatus','WorkerRestartStatus','WuaRebootStatus','WuaRebootSource','LocalWuaCleanup','RebootEvidenceCoverage','CBSRebootPending','WindowsUpdateRebootRequired','PendingFileRenameOperations','CBSPackagesPending','WindowsPatchInstalledAt','DotNetPatchInstalledAt','DotNetParentKB','DotNetComponentKB','WindowsPatchTimePrecision','DotNetPatchTimePrecision','InstallEvidenceSource','WuaHistoryStatus','SystemEventStatus','OperationalEventStatus','CBSInventoryStatus','InstallEvidence','RebootEvidence','UpdateAssessment','CVE142748','CVE105519','CVE145705','Net35','Net35Status','FileStatus','WorkerStatus','ConfigStatus','HuntStatus','FindingsCount','UpdateSource','WSUS','ScanStatus','MissingSecurity','MissingSoftware','HiddenSecurity','Overall','Notes')
     $rows.Add(($data | Select-Object -Property (@(@{n='Target';e={$target}}) + $fields)))
 }
 function Save-Reports {
@@ -470,7 +663,7 @@ function Save-Reports {
 }
 Write-Host "Targets: $($targets.Count) | FastOnly: $FastOnly | Output: $OutputDirectory" -ForegroundColor Cyan
 if ($PSCmdlet.ParameterSetName -eq 'Local') {
-    $data = & $worker ([bool]$FastOnly) ([bool]$ThreatHunt) $HuntDays
+    $data = & $worker ([bool]$FastOnly) ([bool]$ThreatHunt) $HuntDays $false ([bool]$LocalWuaCollector)
     Add-Result $targets[0] $data ''
     Save-Reports
 } else {
@@ -480,7 +673,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Local') {
         Write-Host "Auditing $($i+1)-$($i+$batch.Count) / $($targets.Count)" -ForegroundColor Cyan
         $job = $null; $raw = @(); $errors = @()
         try {
-            $invoke = @{ ComputerName=$batch; ScriptBlock=$worker; ArgumentList=@([bool]$FastOnly,[bool]$ThreatHunt,$HuntDays); Authentication='Kerberos'; ThrottleLimit=$ThrottleLimit; SessionOption=$options; AsJob=$true; ErrorAction='Stop' }
+            $invoke = @{ ComputerName=$batch; ScriptBlock=$worker; ArgumentList=@([bool]$FastOnly,[bool]$ThreatHunt,$HuntDays,$true,[bool]$LocalWuaCollector); Authentication='Kerberos'; ThrottleLimit=$ThrottleLimit; SessionOption=$options; AsJob=$true; ErrorAction='Stop' }
             if ($Credential) { $invoke.Credential=$Credential }
             $job = Invoke-Command @invoke
             $null = Wait-Job -Job $job -Timeout $BatchTimeoutSeconds
@@ -498,14 +691,14 @@ if ($PSCmdlet.ParameterSetName -eq 'Local') {
         Save-Reports
     }
 }
-$rows | Select-Object Target,IIS,Build,Framework,WindowsStatus,DotNetStatus,PendingReboot,ScanStatus,MissingSecurity,Overall | Format-Table -AutoSize
+$rows | Select-Object Target,IIS,Build,Framework,WindowsStatus,DotNetStatus,SecurityPatchRestartStatus,GeneralRebootStatus,WuaRebootStatus,ScanStatus,Overall | Format-Table -AutoSize
 Write-Host "`nSummary:" -ForegroundColor Cyan
 $rows | Group-Object Overall | Select-Object Count,Name | Format-Table -AutoSize
 Write-Host "Reports saved to: $OutputDirectory" -ForegroundColor Cyan
 
 # Final local reports. No remote upload, external scripts, or network dependencies.
 ConvertTo-Json -InputObject ($details.ToArray()) -Depth 10 | Set-Content -Path (Join-Path $OutputDirectory 'Details.json') -Encoding UTF8
-$columns=@('Target','Overall','IIS','OS','Build','Framework','CVE142748','CVE105519','CVE145705','PendingReboot','RebootEvidence','RestartStatus','ConfigStatus','WorkerStatus','ScanStatus','UpdateAssessment','MissingSecurity','FindingsCount','Notes')
+$columns=@('Target','Overall','IIS','OS','Build','Framework','CVE142748','CVE105519','CVE145705','PendingReboot','RebootEvidence','SecurityPatchRestartStatus','GeneralRebootStatus','WuaRebootStatus','RebootEvidenceCoverage','WorkerRestartStatus','WindowsPatchInstalledAt','DotNetPatchInstalledAt','InstallEvidenceSource','ConfigStatus','WorkerStatus','ScanStatus','UpdateAssessment','MissingSecurity','FindingsCount','Notes')
 $main=@($rows | Select-Object $columns | ConvertTo-Html -Fragment) -join "`n"
 $stats=@($rows | Group-Object Overall | Select-Object Name,Count | ConvertTo-Html -Fragment) -join "`n"
 $head=@'
@@ -536,6 +729,6 @@ for(const s of [...new Set(rows.map(r=>r.cells[idx].textContent))].sort()){const
 headers.forEach((h,i)=>h.onclick=()=>{let asc=h.dataset.asc!=='1';h.dataset.asc=asc?'1':'0';rows.sort((a,b)=>(asc?1:-1)*a.cells[i].textContent.localeCompare(b.cells[i].textContent,undefined,{numeric:true}));for(const r of rows)b.appendChild(r);});
 </script>
 '@
-$body="<h1>IIS Security and Windows Patch Audit v2.1</h1><p>Baseline: 2026-12-16 | Run: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Targets: $($rows.Count)</p><p>Patch evidence is not proof of no compromise. Unknown CVE baselines remain REVIEW; WUA reflects the configured update source. Worker versions describe backing files, not a memory integrity check.</p>$stats<h2>Servers</h2><input id='query' oninput='filter()' placeholder='Search servers, CVEs, notes'><select id='status' onchange='filter()'><option value=''>All statuses</option></select><div id='servers' class='tablewrap'>$main</div><p>Scroll horizontally to view all columns. Expand Show notes for diagnostic details. See Files.csv, Apps.csv, Workers.csv, Findings.csv, MissingUpdates.csv and Details.json for evidence.</p>$script"
-ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.1' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
+$body="<h1>IIS Security and Windows Patch Audit v2.2</h1><p>Baseline: 2026-12-16 | Run: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Targets: $($rows.Count)</p><p>Patch evidence is not proof of no compromise. Unknown CVE baselines remain REVIEW; WUA reflects the configured update source. Blank PendingReboot means incomplete evidence, not False. Exact installation times are UTC; date-only evidence is local. Worker versions describe backing files, not a memory integrity check.</p>$stats<h2>Servers</h2><input id='query' oninput='filter()' placeholder='Search servers, CVEs, notes'><select id='status' onchange='filter()'><option value=''>All statuses</option></select><div id='servers' class='tablewrap'>$main</div><p>Scroll horizontally to view all columns. Expand Show notes for diagnostic details. See Files.csv, Apps.csv, Workers.csv, Findings.csv, MissingUpdates.csv and Details.json for evidence.</p>$script"
+ConvertTo-Html -Head $head -Body $body -Title 'IIS Security Audit v2.2' | Set-Content -Path (Join-Path $OutputDirectory 'Report.html') -Encoding UTF8
 if ($OpenReport) {Invoke-Item (Join-Path $OutputDirectory 'Report.html')}
