@@ -51,6 +51,8 @@ param(
     [string]$OutputDirectory = (Join-Path $PWD ('IIS-Audit-' + (Get-Date -Format 'yyyyMMdd-HHmmss')))
 )
 $ErrorActionPreference = 'Stop'
+if (($MsrcMonth -or $MsrcCvrfPath -or $DotNetReleaseIndexPath) -and -not $MsrcAssessment) {throw 'MSRC source parameters require -MsrcAssessment.'}
+if (@($MsrcMonth).Count + @($MsrcCvrfPath).Count -gt 12) {throw 'Select at most 12 MSRC source documents per run.'}
 if (($DiscoveryOSDetection -or $DiscoveryWindowsOnly) -and -not $NetworkDiscovery) {throw 'DiscoveryOSDetection and DiscoveryWindowsOnly require -NetworkDiscovery.'}
 $worker = {
     param([bool]$SkipScan,[bool]$Hunt,[int]$Days,[bool]$IsRemote=$false,[bool]$UseLocalWuaCollector=$false)
@@ -835,17 +837,56 @@ function Get-MsrcServerProduct($Data) {
     if ($suffix -eq '?') {return ''}
     "Windows Server $year$suffix"
 }
+function Get-MsrcFrameworkMatch($Data,[string]$ProductName) {
+    $osProduct=Get-MsrcServerProduct $Data
+    if (-not $osProduct) {return $false}
+    # Only explicit framework/OS names. Combined 3.5 + 4.x product rows require both.
+    if ($ProductName -notmatch '^(?:Microsoft )?\.NET Framework (3\.5|4\.\d+(?:\.\d+)?)(?: AND (4\.\d+(?:\.\d+)?))? on (.+)$') {return $false}
+    $first=$Matches[1];$second=$Matches[2];$os=$Matches[3]
+    if ($os -ne $osProduct) {return $false}
+    if ($first -eq '3.5') {
+        return ($Data.Net35 -eq 'INSTALLED' -and (-not $second -or $Data.Framework -eq $second))
+    }
+    return (-not $second -and $Data.Framework -eq $first)
+}
+function Get-MsrcRuntimeMatch($Runtime,[string]$ProductName) {
+    if ($Runtime.Version -notmatch '^(\d+\.\d+)\.\d+$') {return ''}
+    $channel=$Matches[1]
+    # Explicit product names only; generic .NET rows are channel-level evidence, not runtime proof.
+    if ($ProductName -notmatch '^(?:Microsoft )?(\.NET|\.NET Core|ASP\.NET Core)(?: Runtime)? (\d+\.\d+)(?: (?:on|for) Windows)?$') {return ''}
+    $family=$Matches[1];$version=$Matches[2]
+    if ($version -ne $channel) {return ''}
+    if ($family -eq 'ASP.NET Core' -and $Runtime.Product -ne 'Microsoft.AspNetCore.App') {return ''}
+    if ($family -ne 'ASP.NET Core' -and $Runtime.Product -ne 'Microsoft.NETCore.App') {return ''}
+    if ($ProductName -match '(?i)\bRuntime\b') {return 'EXPLICIT_RUNTIME'}
+    return 'CHANNEL_CANDIDATE'
+}
+function Get-MsrcRuntimeCveAssessment($Runtime,$Rule,$ReleaseIndex) {
+    $match=Get-MsrcRuntimeMatch $Runtime $Rule.ProductName
+    $status='RUNTIME_APPLICABILITY_REVIEW';$evidence='Product channel matches; verify exact component, affected range and platform in advisory.'
+    if ($match -eq 'EXPLICIT_RUNTIME' -and $Rule.SourceStatus -eq 'VENDOR_FIX' -and $Rule.FixedBuild -match '^\d+\.\d+\.\d+$' -and $Runtime.Version -match '^(\d+\.\d+)\.\d+$') {
+        $channel=$Matches[1]
+        $metadata=@($ReleaseIndex.'releases-index' | Where-Object {$_.'channel-version' -eq $channel})
+        # CVRF may publish SDK build numbers. Never compare a generic SDK threshold to runtime.
+        if ($metadata.Count -eq 1 -and $Rule.FixedBuild -eq [string]$metadata[0].'latest-runtime') {
+            $status=if ([version]$Runtime.Version -lt [version]$Rule.FixedBuild) {'BELOW_RUNTIME_FIX'} else {'RUNTIME_FIX_VERSION_MET'}
+            $evidence='Explicit runtime product and single vendor fixed version corroborated by official release index. Installed directory evidence only; app-specific applicability and loaded version remain unverified.'
+        }
+    }
+    [pscustomobject]@{Status=$status;Evidence=$evidence}
+}
 function Get-MsrcAssessment($Data,$Rule) {
     $name=[string]$Rule.ProductName;$product=Get-MsrcServerProduct $Data
     $status='PRODUCT_MAPPING_REVIEW';$evidence='No verified exact product/servicing mapping.'
     if ($Data.Overall -in @('REMOTE_FAILED','AUDIT_ERROR')) {return [pscustomobject]@{Status='AUDIT_UNAVAILABLE';Evidence='Target audit did not complete.'}}
-    if ($product -and $name -eq $product) {
+    $frameworkMatch=Get-MsrcFrameworkMatch $Data $name
+    if (($product -and $name -eq $product) -or $frameworkMatch) {
         if ($Rule.SourceStatus -ne 'VENDOR_FIX') {$status='NO_VENDOR_FIX_REVIEW';$evidence='No applicable vendor-fix entry in this document.'}
         elseif ($Rule.KB -and @($Data.MissingUpdates | Where-Object {($_.KB -split ';') -contains $Rule.KB}).Count) {
-            $status='UPDATE_OFFERED';$evidence='Matching KB offered by configured update source.'
+            $status=if ($Data.InstalledKBs -contains $Rule.KB) {'CONFLICTING_KB_EVIDENCE'} else {'UPDATE_OFFERED'};$evidence='Matching KB offered by configured update source; reconcile with installed evidence if conflicting.'
         } elseif ($Rule.KB -and $Data.InstalledKBs -contains $Rule.KB) {
             $status='KB_PRESENT';$evidence='Exact product-linked KB appears in installed QFE inventory; reboot remains separate.'
-        } elseif ($product -notmatch '2025' -and $Rule.FixedBuild -match '^10\.0\.(\d+)\.(\d+)$') {
+        } elseif (-not $frameworkMatch -and $product -notmatch '2025' -and $Rule.FixedBuild -match '^10\.0\.(\d+)\.(\d+)$') {
             $fixedBase=$Matches[1];$fixedUbr=$Matches[2]
             if ($Data.Build -match '^(\d+)\.(\d+)$' -and $Matches[1] -eq $fixedBase) {
                 $status=if ([long]$Matches[2] -ge [long]$fixedUbr) {'FIX_BUILD_MET'} else {'BELOW_FIXED_BUILD'}
@@ -913,22 +954,32 @@ function Invoke-ExtendedAssessment {
         }
         foreach ($b in @($d.HostingBundles | Where-Object {$_})) {$hosting.Add([pscustomobject]@{Target=$item.Target;Kind='HOSTING_BUNDLE';Name=$b.Name;Version=$b.Version;Path='';Status='INVENTORY_ONLY'})}
         foreach ($m in @($d.AncmModules | Where-Object {$_})) {$hosting.Add([pscustomobject]@{Target=$item.Target;Kind='ANCM_MODULE';Name='ASP.NET Core Module';Version=$m.FileVersion;Path=$m.Path;Status='INVENTORY_ONLY'})}
-        # Emit exact mapped product rules; otherwise one explicit review per CVE, not a false PASS.
+        # Assess per vendor product/fix, including independent Framework and runtime rows.
         foreach ($group in @($catalog | Group-Object CVE)) {
-            $matched=@($group.Group | Where-Object {$product -and $_.ProductName -eq $product})
-            if (-not $matched.Count) {
-                $r=$group.Group[0]
-                $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity='Unknown';Product=$product;KB='';FixedBuild='';Status=if ($d.Overall -in @('REMOTE_FAILED','AUDIT_ERROR')) {'AUDIT_UNAVAILABLE'} else {'PRODUCT_MAPPING_REVIEW'};Evidence='No exact server-product match; review catalog, Framework/runtime applicability and servicing branch.';Document=$r.Document})
-                continue
+            $emitted=$false
+            foreach ($r in $group.Group) {
+                if (($product -and $r.ProductName -eq $product) -or (Get-MsrcFrameworkMatch $d $r.ProductName)) {
+                    $a=Get-MsrcAssessment $d $r
+                    $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity=$r.Severity;Product=$r.ProductName;InstalledVersion=if ($r.ProductName -match 'Framework') {$d.Framework} else {$d.Build};KB=$r.KB;FixedBuild=$r.FixedBuild;Status=$a.Status;Evidence=$a.Evidence;Document=$r.Document})
+                    $emitted=$true
+                }
+                if ($d.Overall -notin @('REMOTE_FAILED','AUDIT_ERROR')) {
+                    foreach ($rt in @($d.ModernRuntimes | Where-Object {$_})) {
+                        if (-not (Get-MsrcRuntimeMatch $rt $r.ProductName)) {continue}
+                        $a=Get-MsrcRuntimeCveAssessment $rt $r $index
+                        $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity=$r.Severity;Product="$($r.ProductName) [$($rt.Product) / $($rt.Architecture)]";InstalledVersion=$rt.Version;KB=$r.KB;FixedBuild=$r.FixedBuild;Status=$a.Status;Evidence=$a.Evidence;Document=$r.Document})
+                        $emitted=$true
+                    }
+                }
             }
-            foreach ($r in $matched) {
-                $a=Get-MsrcAssessment $d $r
-                $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity=$r.Severity;Product=$r.ProductName;KB=$r.KB;FixedBuild=$r.FixedBuild;Status=$a.Status;Evidence=$a.Evidence;Document=$r.Document})
+            if (-not $emitted) {
+                $r=$group.Group[0]
+                $cves.Add([pscustomobject]@{Target=$item.Target;CVE=$r.CVE;Title=$r.Title;Severity='Unknown';Product=$product;InstalledVersion='';KB='';FixedBuild='';Status=if ($d.Overall -in @('REMOTE_FAILED','AUDIT_ERROR')) {'AUDIT_UNAVAILABLE'} else {'PRODUCT_MAPPING_REVIEW'};Evidence='No exact mapped product; consult catalog and verify applicability. Not proof of absence.';Document=$r.Document})
             }
         }
     }
     $coverage=if (-not $Enabled) {'NOT_REQUESTED'} elseif (-not $catalog.Count) {'NO_CATALOG'} elseif (@($sources | Where-Object Status -in @('FAILED','INVALID_MONTH')).Count) {'PARTIAL'} else {'CATALOG_LOADED'}
-    [pscustomobject]@{Metadata=[pscustomobject]@{Status=$coverage;Sources=$sources.ToArray();AdvisoryCount=@($catalog | Select-Object -ExpandProperty CVE -Unique).Count;ProductRuleCount=$catalog.Count;Scope='Web stack advisory title selection; exact supported Windows Server product mapping only; runtime channel assessment independent.';RuntimeCoverage=@($AuditDetails | ForEach-Object {[pscustomobject]@{Target=$_.Target;Status=if ($_.Data.ModernRuntimeStatus) {$_.Data.ModernRuntimeStatus} else {'UNAVAILABLE'}}})};Catalog=$catalog;Assessments=$cves.ToArray();Runtimes=$runtime.ToArray();Hosting=$hosting.ToArray()}
+    [pscustomobject]@{Metadata=[pscustomobject]@{Status=$coverage;Sources=$sources.ToArray();AdvisoryCount=@($catalog | Select-Object -ExpandProperty CVE -Unique).Count;ProductRuleCount=$catalog.Count;Scope='Web stack advisory title selection; conservative Windows Server, Framework and runtime product mapping; runtime channel assessment independent.';RuntimeCoverage=@($AuditDetails | ForEach-Object {[pscustomobject]@{Target=$_.Target;Status=if ($_.Data.ModernRuntimeStatus) {$_.Data.ModernRuntimeStatus} else {'UNAVAILABLE'}}})};Catalog=$catalog;Assessments=$cves.ToArray();Runtimes=$runtime.ToArray();Hosting=$hosting.ToArray()}
 }
 
 # Optional controller-side network inventory. No credential attempts on discovered hosts.
@@ -1568,7 +1619,7 @@ if ($NetworkDiscovery) {
 $extended=Invoke-ExtendedAssessment -AuditDetails ($details.ToArray()) -Enabled:$MsrcAssessment -Months $MsrcMonth -CvrfPaths $MsrcCvrfPath -ReleasePath $DotNetReleaseIndexPath -Timeout $AdvisoryTimeoutSeconds
 $extendedJson=ConvertTo-Json -InputObject $extended -Depth 12
 $extendedJson | Set-Content -LiteralPath (Join-Path $OutputDirectory 'ExtendedAssessment.json') -Encoding UTF8
-foreach ($export in @(@{Name='CVEAssessment';Rows=$extended.Assessments;Header='Target,CVE,Title,Severity,Product,KB,FixedBuild,Status,Evidence,Document'},@{Name='MsrcCatalog';Rows=$extended.Catalog;Header='CVE,Title,ProductID,ProductName,Severity,KB,FixedBuild,Document,Revision,SourceStatus'},@{Name='ModernRuntimes';Rows=$extended.Runtimes;Header='Target,Product,Version,Architecture,Path,Channel,LatestRuntime,EndOfSupport,Status'},@{Name='HostingInventory';Rows=$extended.Hosting;Header='Target,Kind,Name,Version,Path,Status'})) {
+foreach ($export in @(@{Name='CVEAssessment';Rows=$extended.Assessments;Header='Target,CVE,Title,Severity,Product,InstalledVersion,KB,FixedBuild,Status,Evidence,Document'},@{Name='MsrcCatalog';Rows=$extended.Catalog;Header='CVE,Title,ProductID,ProductName,Severity,KB,FixedBuild,Document,Revision,SourceStatus'},@{Name='ModernRuntimes';Rows=$extended.Runtimes;Header='Target,Product,Version,Architecture,Path,Channel,LatestRuntime,EndOfSupport,Status'},@{Name='HostingInventory';Rows=$extended.Hosting;Header='Target,Kind,Name,Version,Path,Status'})) {
     $path=Join-Path $OutputDirectory ($export.Name+'.csv')
     if (@($export.Rows).Count) {$export.Rows | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8}
     else {$export.Header | Set-Content -LiteralPath $path -Encoding UTF8}
@@ -2455,7 +2506,7 @@ function initExtended(){
  byId("extendedMeta").textContent=m.Status+" | "+m.AdvisoryCount+" selected CVEs | "+m.ProductRuleCount+" product/fix entries";
  byId("extendedSources").textContent=JSON.stringify(m,null,2);
  byId("downloadExtended").onclick=()=>download("ExtendedAssessment.json",bytesFromBase64("extended-data"));
- const configs=[["cve",extendedData.Assessments,["Target","CVE","Title","Severity","Product","KB","FixedBuild","Status","Evidence"]],["runtime",extendedData.Runtimes,["Target","Product","Version","Architecture","LatestRuntime","EndOfSupport","Status"]],["hosting",extendedData.Hosting,["Target","Kind","Name","Version","Path","Status"]]];
+ const configs=[["cve",extendedData.Assessments,["Target","CVE","Title","Severity","Product","InstalledVersion","KB","FixedBuild","Status","Evidence"]],["runtime",extendedData.Runtimes,["Target","Product","Version","Architecture","LatestRuntime","EndOfSupport","Status"]],["hosting",extendedData.Hosting,["Target","Kind","Name","Version","Path","Status"]]];
  for(const [id,items,cols] of configs){
   const list=Array.isArray(items)?items:[],head=byId(id+"Head"),body=byId(id+"Body"),query=byId(id+"Query");
   const tr=el("tr");for(const c of cols)tr.append(el("th",c));head.append(tr);
