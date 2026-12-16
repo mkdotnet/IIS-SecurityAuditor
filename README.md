@@ -1,6 +1,6 @@
 # IIS Security Auditor
 
-Read-only PowerShell auditing for Windows patch compliance, IIS, ASP.NET and Active Directory estates.
+Read-only by default PowerShell auditing for Windows patch compliance, IIS, ASP.NET and Active Directory estates.
 
 **Version 2.2 | CVE baseline: 2026-12-16 | Preview**
 
@@ -120,7 +120,7 @@ The security patch restart chronology and general pending-reboot indicators are 
 Default collection does not register scheduled tasks. For an explicitly authorized remote scan, optionally request the WUA reboot flag using a short-lived local SYSTEM scheduled task:
 
 ```powershell
-.\Audit-IISSecurity.ps1 -ComputerName IIS2022 -FastOnly -LocalWuaCollector -OpenReport
+.\Audit-IISSecurity.ps1 -ComputerName IIS-01.example.test -FastOnly -LocalWuaCollector -OpenReport
 ```
 
 This optional probe is for the reboot flag only, not a workaround for WUA update search/history failures. It does not install updates or reboot the host. It registers and starts a unique task, then attempts cleanup in a finally block; review cleanup status and check for orphan tasks if the scan is interrupted. See [operations](docs/OPERATIONS.md) and [report semantics](docs/REPORTS.md).
