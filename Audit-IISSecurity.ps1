@@ -726,6 +726,43 @@ $worker = {
                 if ($r.DotNetKB -and @($missing | Where-Object { ($_.KB -split ';') -contains $r.DotNetKB }).Count -gt 0) { $r.DotNetStatus='MISSING'; $r.CVE142748='MISSING' }
             } catch { $r.ScanStatus='FAILED'; $notes.Add("WUA search: $($_.Exception.Message)") }
         }
+        # December 15 guidance: bounded passive campaign triage; no remediation.
+        if ($Hunt -and $r.IIS -eq 'INSTALLED') {
+            $knownHashes=@('3915ffe2f8f9bf922b3c2932bc36567d3502eb3d4ea39c6227ebb178715e5647','9a58148e4e1c76300bfb963558d0c8a66bee0a7f8a724ec91b6b3b05c0081b83','02c28d2dc4913434607a15947b93dc7c6185f7009f190bac8fc648e2d681fd41','31ded54b265bfca16fcf092de87066e39c57c492a80ad967b5d4cc21998c7ac3')
+            $suspectNames=@('iis.exe','iisadmin.exe.exe','iisadmin.exe','dllhost.exe','dll.exe','sihosts.exe')
+            try {
+                $paths=@(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {$_.Name -in $suspectNames -and $_.ExecutablePath -match '^[A-Za-z]:\\'} | Select-Object -ExpandProperty ExecutablePath -Unique)
+                if ($paths.Count -gt 100) {$r.HuntStatus='PARTIAL';$notes.Add('Campaign process hash cap reached.')}
+                foreach ($p in @($paths | Select-Object -First 100)) {
+                    try {
+                        $item=Get-Item -LiteralPath $p -ErrorAction Stop
+                        if ($item.Length -gt 100MB -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {$r.HuntStatus='PARTIAL';continue}
+                        $hash=(Get-FileHash -LiteralPath $p -Algorithm SHA256 -ErrorAction Stop).Hash
+                        if ($hash -in $knownHashes) {Add-Finding 'ThreatHunt' 'High' $p "Microsoft Dec 15 campaign SHA256 match: $hash"}
+                        elseif ($item.Name -in @('iis.exe','iisadmin.exe.exe','iisadmin.exe','dll.exe','sihosts.exe')) {Add-Finding 'ThreatHunt' 'Review' $p 'Campaign-associated filename; name alone does not establish compromise.'}
+                    } catch {$r.HuntStatus='PARTIAL'}
+                }
+            } catch {$r.HuntStatus='PARTIAL';$notes.Add('Campaign process inventory unavailable.')}
+            try {
+                $tasks=@(Get-ScheduledTask -ErrorAction Stop)
+                foreach ($task in @($tasks | Select-Object -First 3000)) {
+                    foreach ($action in @($task.Actions)) {
+                        $exe=[IO.Path]::GetFileName(([string]$action.Execute).Trim('"'))
+                        if ($exe -in @('iis.exe','iisadmin.exe.exe','iisadmin.exe','dll.exe','sihosts.exe')) {Add-Finding 'ThreatHunt' 'Review' "$($task.TaskPath)$($task.TaskName)" "Scheduled task executes campaign-associated filename: $exe; validate legitimacy."}
+                    }
+                }
+                if ($tasks.Count -gt 3000) {$r.HuntStatus='PARTIAL';$notes.Add('Campaign scheduled-task cap reached.')}
+            } catch {$r.HuntStatus='PARTIAL';$notes.Add('Campaign scheduled-task inspection unavailable.')}
+            try {
+                if (Get-Command Get-MpThreat -ErrorAction SilentlyContinue) {
+                    $hits=@(Get-MpThreat -ErrorAction Stop | Where-Object {$_.ThreatName -match '(?i)IISNemes|IISMemLeak|IISAuthBypass|Convagent\.(DA|DB)'})
+                    foreach ($threat in @($hits | Select-Object -First 200)) {
+                        Add-Finding 'ThreatHunt' 'High' 'Microsoft Defender' ("Recorded related detection: "+$threat.ThreatName+"; correlate timestamp and remediation.")
+                    }
+                    if ($hits.Count -gt 200) {$r.HuntStatus='PARTIAL';$notes.Add('Campaign Defender detection cap reached.')}
+                } else {$r.HuntStatus='PARTIAL';$notes.Add('Defender threat history not available.')}
+            } catch {$r.HuntStatus='PARTIAL';$notes.Add('Defender threat history read failed.')}
+        }
         $r.UpdateAssessment=if ($SkipScan) {'NOT_RUN'} elseif ($r.ScanStatus -ne 'SUCCESS') {'SCAN_INCOMPLETE'} elseif ($r.MissingSecurity -gt 0) {'SECURITY_UPDATES_OFFERED'} elseif ($r.MissingSoftware -gt 0) {'OTHER_UPDATES_OFFERED'} else {'NO_UPDATES_OFFERED_BY_CONFIGURED_SOURCE'}
         if ($r.WindowsStatus -eq 'MISSING' -or $r.CVE142748 -eq 'MISSING' -or $r.CVE145705 -eq 'MISSING' -or $r.MissingSecurity -gt 0) { $r.Overall='UPDATE_REQUIRED' }
         elseif ($r.PendingReboot) { $r.Overall='REBOOT_REVIEW' }
