@@ -59,3 +59,13 @@ Additional Windows integration cases (not covered by the pure test):
 - Confirm CSV, JSON, HTML and console expose independent restart states; never infer False from inaccessible evidence.
 
 The workflow checks parsing and pure helper assertions; it does not run remote infrastructure scans.
+
+## v2.3 report validation
+
+- Verify timestamp formatting with the pure regression suite: exact target-local minute display, raw UTC retained, date-only evidence unchanged.
+- Verify every CSV summary field has column help and the default set has 12 fields.
+- Parse the embedded dashboard JavaScript using Node.js --check (CI; no server audit).
+- Manual browser pilot: open Report.html offline; sort, filter, search hidden fields, toggle columns, restore presets, open/close header and status help; verify no matching-row state.
+- Download full JSON and compare with Details.json. Filtered download must retain all summary properties for matching rows. Check both downloads with Unicode and hostile markup-like text in synthetic data; no text should execute.
+- Compare target-local times to Get-Date and LastBootUpTime on the target. For cross-zone comparisons inspect raw UTC fields.
+- Verify successful local WUA fallback removes the obsolete direct COM note but retains WuaDirectStatus; unsuccessful fallback is still reported.
