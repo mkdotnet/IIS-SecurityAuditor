@@ -3,6 +3,7 @@
 ## 2.3 — 2026-12-16
 
 ### Documentation
+- Added prominent English/Persian navigation at the top of both READMEs and reorganized Quick Start into two explicit acquisition options with a shared execution step.
 - Added direct standalone script and ZIP downloads, PowerShell Invoke-WebRequest instructions and update guidance for users without Git.
 - Added explicit standalone/workgroup instructions in English and Persian, including quick/full/threat-triage local commands and local WUA behavior.
 
