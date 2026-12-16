@@ -82,3 +82,7 @@ Help: فارسی / Help: English switches only descriptions, status explanations
 ## Persian help wording (v2.4.1)
 
 All Persian column and state descriptions and actions were rewritten for practical administrator use rather than literal translation. Technical identifiers and field titles remain English. Count-based messages distinguish high findings, hidden security updates and offered security updates. The audit engine, statuses and export schema are unchanged.
+
+## Network discovery (v2.5)
+
+NetworkDiscovery.csv and NetworkDiscovery.json are independent of Servers.csv and Details.json. The HTML section has a separate JSON download and search/filter controls. An AD name match is only a candidate, no AD name match does not assert workgroup membership, and an unobserved address is not classified offline. A matched existing audit result is not a PASS. See [field/status semantics](NETWORK-DISCOVERY.md#outputs).
