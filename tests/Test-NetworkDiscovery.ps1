@@ -6,7 +6,7 @@ $root=Split-Path -Parent $PSScriptRoot
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Audit-IISSecurity.ps1'),[ref]$tokens,[ref]$errors)
 if ($errors.Count) {throw ($errors | Out-String)}
-foreach ($name in @('Convert-DiscoveryIPv4Number','Convert-DiscoveryIPv4Text','Get-DiscoveryRange','Get-DiscoveryAddressPlan','Get-DiscoveryPrefix','Test-DiscoveryName','Resolve-DiscoveryADMatch','Read-NmapDiscoveryXml','Invoke-DiscoveryParallel','Invoke-NetworkInventory')) {
+foreach ($name in @('Convert-DiscoveryIPv4Number','Convert-DiscoveryIPv4Text','Get-DiscoveryRange','Get-DiscoveryAddressPlan','Get-DiscoveryPrefix','Test-DiscoveryName','Resolve-DiscoveryADMatch','Read-NmapDiscoveryXml','Get-DiscoveryOSFamily','Resolve-DiscoveryOS','Read-NmapOSXml','Invoke-DiscoveryParallel','Invoke-NetworkInventory')) {
     $nodes=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true))
     if ($nodes.Count -ne 1) {throw "Expected exactly one helper: $name"}
     . ([scriptblock]::Create($nodes[0].Extent.Text))
@@ -82,6 +82,41 @@ $jobs=Invoke-DiscoveryParallel -Addresses @('alpha','beta','gamma') -Code {param
 Assert-Equal $jobs.Complete $true 'Parallel scheduler completes'
 Assert-Equal $jobs.Completed 3 'All synthetic jobs completed'
 Assert-Equal (($jobs.Results.Value | Sort-Object) -join ',') 'alpha,beta,gamma' 'Synthetic results retained'
+# OS classification and Nmap XML: synthetic data only.
+Assert-Equal (Get-DiscoveryOSFamily 'Microsoft Windows Server 2022') 'Windows' 'Windows family'
+Assert-Equal (Get-DiscoveryOSFamily 'Ubuntu Linux') 'Linux' 'Linux family'
+Assert-Equal (Get-DiscoveryOSFamily 'MikroTik RouterOS') 'NetworkDevice' 'Router family'
+Assert-Equal (Get-DiscoveryOSFamily '') 'Unknown' 'Empty OS'
+$o=Resolve-DiscoveryOS -Name 'Windows Server 2022' -Source 'AUTHENTICATED_AUDIT'
+Assert-Equal $o.OSConfidence 'VERIFIED' 'Authenticated OS'
+$o=Resolve-DiscoveryOS -Name 'Windows Server' -Source 'AD_RECORD_UNVERIFIED'
+Assert-Equal $o.OSConfidence 'MEDIUM' 'AD is not verified'
+$o=Resolve-DiscoveryOS -Name '' -Source ''
+Assert-Equal $o.OSFamily 'Unknown' 'No evidence stays unknown'
+$osXml=@'
+<nmaprun>
+<host><status state="up"/><address addr="192.0.2.3" addrtype="ipv4"/><os><osmatch name="Microsoft Windows Server" accuracy="98"><osclass osfamily="Windows" accuracy="98"/></osmatch></os></host>
+<host><status state="up"/><address addr="192.0.2.4" addrtype="ipv4"/><os><osmatch name="Linux" accuracy="97"><osclass osfamily="Linux" accuracy="97"/></osmatch><osmatch name="Microsoft Windows" accuracy="95"><osclass osfamily="Windows" accuracy="95"/></osmatch></os></host>
+<host><status state="up"/><address addr="192.0.2.5" addrtype="ipv4"/></host>
+<runstats><finished exit="success"/></runstats>
+</nmaprun>
+'@
+$osParsed=@(Read-NmapOSXml $osXml)
+Assert-Equal $osParsed.Count 3 'OS XML includes no-match hosts'
+$o=Resolve-DiscoveryOS -Candidates $osParsed[0].Candidates
+Assert-Equal $o.OSFamily 'Windows' 'Fingerprint Windows'
+Assert-Equal $o.OSConfidence 'HIGH' 'Strong fingerprint is estimate'
+Assert-Equal $o.NmapMatchAccuracy 98 'Raw match score'
+$o=Resolve-DiscoveryOS -Candidates $osParsed[1].Candidates
+Assert-Equal $o.OSFamily 'Unknown' 'Competing OS families'
+Assert-Equal $o.OSIdentityConflict $true 'OS conflict reported'
+$o=Resolve-DiscoveryOS -Name 'Linux' -Source 'AD_RECORD_UNVERIFIED' -Candidates $osParsed[0].Candidates
+Assert-Equal $o.OSFamily 'Unknown' 'AD/fingerprint family conflict'
+$o=Resolve-DiscoveryOS -Name 'Windows' -Source 'AUTHENTICATED_AUDIT' -IdentityConflict $true
+Assert-Equal $o.OSFamily 'Unknown' 'IP identity conflict not Windows'
+$o=Resolve-DiscoveryOS -Candidates @([pscustomobject]@{Name='Windows';Family='Windows';Accuracy=80})
+Assert-Equal $o.OSFamily 'Unknown' 'Weak fingerprint alone insufficient'
+Assert-Throws {Read-NmapOSXml '<nmaprun><runstats><finished exit="error"/></runstats></nmaprun>'} 'Failed OS result not success'
 # Pipeline fixture: replace all external providers before invoking the controller inventory.
 # These fixtures never call the real network, DNS, Nmap, DHCP or AD APIs.
 $script:fixtureNmapFails=$false
@@ -130,7 +165,11 @@ function Get-ADComputer {
     [pscustomobject]@{Name='REGISTERED';DNSHostName='registered.example.test';DistinguishedName='CN=REGISTERED,DC=example,DC=test';OperatingSystem='Windows';OperatingSystemVersion='10.0';Enabled=$false}
 }
 function Invoke-NmapDiscovery {
-    param([string]$Executable,[string[]]$Addresses,[int]$Throttle,[int]$TimeoutSeconds)
+    param([string]$Executable,[string[]]$Addresses,[int]$Throttle,[int]$TimeoutSeconds,[switch]$DetectOS)
+    if ($DetectOS) {
+        $script:fixtureOSAddresses=@($Addresses)
+        return [pscustomobject]@{Status='SUCCESS';Error='';Results=@([pscustomobject]@{IPAddress='192.0.2.3';Candidates=@([pscustomobject]@{Name='Microsoft Windows';Family='Windows';Accuracy=98})})}
+    }
     $script:fixtureNmapCalled++
     if ($script:fixtureNmapFails) {return [pscustomobject]@{Status='FAILED';Error='Fixture Nmap failure';Results=@()}}
     [pscustomobject]@{Status='SUCCESS';Error='';Results=@(
@@ -191,4 +230,14 @@ Assert-Equal $fixture.Metadata.ADCatalogStatus 'UNAVAILABLE' 'AD failure indepen
 $foreign=$fixture.Hosts | Where-Object IPAddress -eq '192.0.2.3'
 Assert-Equal $foreign.OnlineStatus 'RESPONDED' 'TCP refusal is response evidence'
 Assert-Equal $foreign.ADMatchStatus 'AD_UNAVAILABLE' 'No false AD absence when catalog unavailable'
+$script:fixtureNmapFails=$false
+$script:fixtureAdFails=$false
+$fixture=Invoke-NetworkInventory -Cidr @('192.0.2.0/29') -Throttle 2 -ProbeTimeout 100 -TimeBudget 30 -MaxAddresses 10 -AdDnsMaxNames 10 -DhcpServers @('dhcp.example.test') -AuditDetails $fixtureAudit -DetectOS -WindowsOnly
+Assert-Equal $fixture.Metadata.WindowsOnly $true 'Windows-only default metadata'
+Assert-Equal ($script:fixtureOSAddresses -join ',') '192.0.2.3' 'Only responsive nonconflicting unverified OS targets'
+Assert-Equal $fixture.Metadata.OSDetectionStatus 'SUCCESS' 'OS stage complete'
+Assert-Equal ($fixture.Hosts | Where-Object IPAddress -eq '192.0.2.3').OSFamily 'Windows' 'Nmap classification stored'
+Assert-Equal ($fixture.Hosts | Where-Object IPAddress -eq '192.0.2.2').OSConfidence 'VERIFIED' 'Verified audit preserved'
+Assert-Equal @($fixture.Hosts).Count 6 'Windows-only never removes full inventory'
+Assert-Equal $fixture.Metadata.WindowsCount 2 'Windows total'
 Write-Host "Network discovery assertions passed: $count"
