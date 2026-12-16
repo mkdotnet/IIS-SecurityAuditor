@@ -124,3 +124,7 @@ IPv4 is visible in the essential view; choose IPv6 address or IP inventory for a
 ## Optional network discovery (v2.5)
 
 See [network discovery guide](NETWORK-DISCOVERY.md) for all parameters, authorized CIDR selection, Nmap/native fallback, DHCP/import enrichment and examples. The feature is off by default. It runs on the controller and never adds discovered hosts to audit target selection. Do not enable automatic scopes when connected to unauthorized VPN or virtual networks. Provider queries may take longer than the active probe budget.
+
+## Optional OS classification (v2.6)
+
+See [network discovery guide](NETWORK-DISCOVERY.md#optional-operating-system-detection-v26). Both new options require NetworkDiscovery. Nmap/Npcap are optional and never installed automatically. OS fingerprinting has a separate time budget, a 256-target cap and does not authenticate to targets. Windows-only changes display, not retained inventory or audit targets.
