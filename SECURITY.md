@@ -18,4 +18,8 @@ Reports can reveal hostnames, installed software, application paths, patch gaps 
 
 ## Status
 
-2.1 is a preview. Findings and PASS labels must be validated against authoritative vendor guidance and incident-response evidence.
+2.2 is a preview. Findings and PASS labels must be validated against authoritative vendor guidance and incident-response evidence.
+
+## Optional local WUA probe
+
+The default audit does not register tasks. The explicitly selected -LocalWuaCollector option does register/start a temporary Local SYSTEM task on a remote target using existing administrative authorization, only to read the WUA reboot flag. It attempts cleanup and reports the result; forced termination can leave an on-demand task. Use only under approved change control. Do not change DCOM/UAC/firewall policies to force COM access. This option never authorizes update installation or a reboot.
