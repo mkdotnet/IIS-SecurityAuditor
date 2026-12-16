@@ -31,6 +31,7 @@ Keep WinRM access scoped to the management network. Do not configure TrustedHost
 | AllDomainServers | Enabled AD computers with Windows Server OS metadata |
 | AllDomainComputers | All enabled AD computers; may also be combined with SearchBase |
 | Credential | Alternative credential for remote execution and applicable AD discovery |
+| LocalWuaCollector | Opt-in temporary SYSTEM task for remote WUA reboot flag only |
 | FastOnly | Skip online WUA search; some WUA history/reboot probes still run |
 | ThreatHunt | Enable bounded process-event and recent-content metadata triage |
 | HuntDays | 1–90, default 30 |
@@ -67,7 +68,7 @@ No DCOM, UAC, Firewall, WinRM or GPO weakening is required. The Windows Update A
 Use `-LocalWuaCollector` only if you explicitly authorize temporary task registration on managed targets:
 
 ```powershell
-.\Audit-IISSecurity.ps1 -ComputerName IIS2022 -FastOnly -LocalWuaCollector -OpenReport
+.\Audit-IISSecurity.ps1 -ComputerName IIS-01.example.test -FastOnly -LocalWuaCollector -OpenReport
 ```
 
 The option is effective only on remote targets when direct WUA reboot access fails. It registers a uniquely named `IIS-SecurityAuditor-Wua-<GUID>` task running a fixed PowerShell command as Local SYSTEM, without a trigger or payload/result files. It polls the task result for up to 45 seconds; the task execution limit is one minute. Cleanup is attempted in finally. This is not a WUA Search or QueryHistory fallback. It does not download/install updates. It requires existing admin authorization and Task Scheduler cmdlets/service. A forcibly terminated run may leave an on-demand task behind. Review `LocalWuaCleanup` and Notes; inspect any remaining tasks before manually removing them.
