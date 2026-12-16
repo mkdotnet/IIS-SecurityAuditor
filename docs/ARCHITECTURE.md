@@ -1,6 +1,6 @@
 # Architecture and roadmap
 
-## Current layout (2.2)
+## Current layout (2.3)
 
 The current tool is deliberately a self-contained PowerShell script for straightforward copying and WinRM execution.
 
@@ -35,3 +35,9 @@ Do not create empty module/baseline placeholders that imply implemented capabili
 General registry indicators and WUA reboot flag are independent of patch chronology. Both Event ID 19 channels and WUA history are collected, with a bounded installed-CBS-package fallback; QFE date-only evidence remains distinguishable. Parent/component mapping is OS-build-specific. Chronology and coverage are exported separately from patch and incident findings.
 
 An optional local SYSTEM task reads only the reboot flag when direct remote COM fails. It is not enabled by default; no task payload or output file is written. Cleanup is best-effort if the run is forcibly interrupted. Full WUA search and history retain their original direct-call paths.
+
+## Offline interactive report (v2.3)
+
+The controller writes standalone CSV/JSON and embeds UTF-8 base64 summary and full detail JSON into the self-contained HTML. Browser code uses textContent and DOM construction (not untrusted innerHTML); exported data never becomes executable markup. The browser builds a selectable, sortable and filterable table, field/state help dialogs and local Blob downloads. It has no network dependencies. Full detailed data remains embedded regardless of visible columns.
+
+The worker formats human timestamps in target-local Windows time to the minute but preserves precise UTC fields and original UTC comparison logic. Initial and final WUA reboot results are separate; successful fallback suppresses the obsolete Notes warning.
